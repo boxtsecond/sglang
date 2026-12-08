@@ -5,7 +5,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from sglang.srt import runtime_context as rc  # noqa: E402
 from sglang.srt.disaggregation import role_switch  # noqa: E402
+from sglang.srt.disaggregation.common.utils import FastQueue  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
+from sglang.srt.disaggregation.nixl import conn as nixl_conn  # noqa: E402
+from sglang.srt.disaggregation.nixl.conn import NixlKVManager  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
@@ -19,8 +22,12 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 )
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import attach_nixl_transport  # noqa: E402
+from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+
+SECOND_NS = 1_000_000_000
 
 
 class TestHandlePdRoleSwitch(unittest.TestCase):
@@ -588,6 +595,167 @@ class TestStartupDecodeGraphReuse(unittest.TestCase):
                         runner.init_decode_cuda_graph.assert_called_once_with()
                 finally:
                     rc.reset_context()
+
+
+class _RecordingTransport:
+    def __init__(self, *, fail=False):
+        self.closed = 0
+        self.fail = fail
+
+    def close(self):
+        if self.fail:
+            raise RuntimeError("NIXL_ERR_BACKEND")
+        self.closed += 1
+
+
+class TestNixlRoleSwitchTeardown(CustomTestCase):
+    def _make_manager(self, mode, *, transport=None):
+        mgr = object.__new__(NixlKVManager)
+        mgr.disaggregation_mode = mode
+        mgr.server_args = SimpleNamespace(enable_pd_role_switch=True)
+        mgr._stopped = False
+        mgr._worker_threads = []
+        mgr._staging_outstanding = {}
+        mgr.request_status = MagicMock(spec=PPConsensusStore)
+        mgr.transport = transport if transport is not None else _RecordingTransport()
+        mgr._kv_packers = [object()]
+        mgr._cp_slice_pack_buffers = [object()]
+        mgr._dcp_pack_buffers = object()
+        mgr._zmq_ctx = zmq.Context()
+        mgr.server_socket = mgr._zmq_ctx.socket(zmq.PULL)
+        mgr.rank_port = mgr.server_socket.bind_to_random_port("tcp://127.0.0.1")
+        if mode == DisaggregationMode.PREFILL:
+            mgr.transfer_queues = []
+            mgr.kv_args = SimpleNamespace(gpu_id=0)
+            mgr.enable_staging = False
+        else:
+            mgr._heartbeat_shutdown = threading.Event()
+        self.addCleanup(self._cleanup, mgr)
+        return mgr
+
+    @staticmethod
+    def _cleanup(mgr):
+        mgr._stopped = True
+        if mgr.disaggregation_mode == DisaggregationMode.PREFILL:
+            for queue in mgr.transfer_queues:
+                queue.put(None)
+        for worker in mgr._worker_threads:
+            worker.join(timeout=5)
+        if not mgr._zmq_ctx.closed:
+            mgr._zmq_ctx.destroy(linger=0)
+
+    def test_teardown_closes_the_transport_and_frees_the_role(self):
+        for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
+            with self.subTest(mode=mode):
+                mgr = self._make_manager(mode)
+                transport = mgr.transport
+                mgr.teardown()
+                self.assertEqual(transport.closed, 1)
+                self.assertIsNone(mgr.transport)
+                # Buffers registered through the transport must not outlive it.
+                self.assertEqual(mgr._kv_packers, [])
+                self.assertEqual(mgr._cp_slice_pack_buffers, [])
+                self.assertIsNone(mgr._dcp_pack_buffers)
+                mgr.request_status.close.assert_called_once_with()
+                # The old rank port is closed, not left bound by the dead manager.
+                ctx = zmq.Context()
+                self.addCleanup(ctx.destroy, linger=0)
+                ctx.socket(zmq.PULL).bind(f"tcp://127.0.0.1:{mgr.rank_port}")
+
+    def test_teardown_deregisters_buffers_through_the_transport(self):
+        mgr = self._make_manager(DisaggregationMode.PREFILL)
+        agent = MagicMock()
+        attach_nixl_transport(mgr, agent, kv=[0x1000], aux=[0x3000], peers=("peer",))
+        mgr.teardown()
+        agent.deregister_memory.assert_called()
+        agent.remove_remote_agent.assert_called_once_with("peer")
+
+    def test_teardown_keeps_the_role_serving_when_it_cannot_prove_quiescence(self):
+        for cause in ("unsettled_transfer", "worker_does_not_stop"):
+            with self.subTest(cause=cause):
+                mgr = self._make_manager(DisaggregationMode.PREFILL)
+                transport = mgr.transport
+                packers = mgr._kv_packers
+                release = threading.Event()
+                self.addCleanup(release.set)
+                if cause == "unsettled_transfer":
+                    mgr._staging_outstanding = {7: 1}
+                else:
+                    stuck = threading.Thread(target=release.wait, daemon=True)
+                    stuck.start()
+                    mgr._worker_threads.append(stuck)
+                with (
+                    patch.object(nixl_conn, "NIXL_TEARDOWN_JOIN_TIMEOUT_S", 0.2),
+                    self.assertRaises(RuntimeError),
+                ):
+                    mgr.teardown()
+                self.assertEqual(transport.closed, 0)
+                self.assertIs(mgr.transport, transport)
+                self.assertEqual(mgr._kv_packers, packers)
+                self.assertFalse(mgr._zmq_ctx.closed)
+                mgr.request_status.close.assert_not_called()
+
+    def test_teardown_keeps_the_buffers_when_the_transport_cannot_close(self):
+        failing = _RecordingTransport(fail=True)
+        mgr = self._make_manager(DisaggregationMode.PREFILL, transport=failing)
+        packers = mgr._kv_packers
+        with self.assertRaisesRegex(RuntimeError, "NIXL_ERR_BACKEND"):
+            mgr.teardown()
+        # Freeing a buffer the transport may still hold is what close() prevents.
+        self.assertIs(mgr.transport, failing)
+        self.assertEqual(mgr._kv_packers, packers)
+        self.assertFalse(mgr._zmq_ctx.closed)
+
+    def test_teardown_stops_every_thread_that_uses_the_socket(self):
+        for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
+            with self.subTest(mode=mode):
+                mgr = self._make_manager(mode)
+                before = set(threading.enumerate())
+                heartbeat = None
+                if mode == DisaggregationMode.PREFILL:
+                    mgr.transfer_queues = [FastQueue() for _ in range(2)]
+                    mgr._start_transfer_workers()
+                    mgr._start_bootstrap_thread()
+                else:
+                    mgr._start_decode_listener_thread()
+                    mgr.heartbeat_interval = 3600
+                    mgr.connection_lock = threading.Lock()
+                    mgr.prefill_info_table = {}
+                    heartbeat = mgr._start_heartbeat_checker_thread()
+                started = set(threading.enumerate()) - before
+                # teardown() joins only tracked threads;
+                # the heartbeat thread never touches the socket, so it is exempt.
+                self.assertEqual(started - {heartbeat}, set(mgr._worker_threads))
+                time.sleep(0.1)  # let each worker park in recv or queue.get
+                self.assertTrue(all(thread.is_alive() for thread in started))
+                with patch.object(threading, "excepthook") as thread_crash:
+                    mgr.teardown()
+                    if heartbeat is not None:
+                        heartbeat.join(timeout=5)
+                self.assertFalse(any(thread.is_alive() for thread in started))
+                thread_crash.assert_not_called()
+
+    def test_transfer_workers_are_tracked_for_teardown(self):
+        mgr = self._make_manager(DisaggregationMode.PREFILL)
+        mgr.transfer_queues = [FastQueue() for _ in range(3)]
+        with patch.object(nixl_conn, "run_on_device"):
+            # An untracked worker could still be mid-transfer when the role is freed.
+            mgr._start_transfer_workers()
+        self.assertEqual(len(mgr._worker_threads), 3)
+        mgr.teardown()
+        self.assertFalse(any(worker.is_alive() for worker in mgr._worker_threads))
+
+    def test_role_switch_gate_accepts_nixl(self):
+        mgr = object.__new__(NixlKVManager)
+        mgr.enable_staging = False
+        scheduler = SimpleNamespace(
+            server_args=SimpleNamespace(enable_pd_role_switch=True),
+            _pd_role_switch_unhealthy=False,
+            _pd_role_switch_in_progress=False,
+            disaggregation_mode=DisaggregationMode.PREFILL,
+            disagg_prefill_bootstrap_queue=SimpleNamespace(kv_manager=mgr),
+        )
+        self.assertIsNone(role_switch._reject_reason(scheduler, "decode"))
 
 
 if __name__ == "__main__":

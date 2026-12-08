@@ -64,6 +64,7 @@ from sglang.srt.disaggregation.nixl.transport import (
     Registration,
     StridedRun,
 )
+from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -320,6 +321,9 @@ def _require_posted(
 # This worker serves other rooms, so bound that wait.
 NIXL_ERR_SETTLE_TIMEOUT_S = 5.0
 NIXL_ERR_SETTLE_POLL_S = 0.001
+
+# Arbitrary; no evidence for the value. Bounds the wait for worker threads to stop.
+NIXL_TEARDOWN_JOIN_TIMEOUT_S = 5.0
 
 
 def _resolve_ucx_device_list(ib_device: str, gpu_id: int) -> Optional[str]:
@@ -662,6 +666,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     reports_transfer_latency = True
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    supports_role_switch = True
     enable_unified_memory: bool = False
 
     def __init__(
@@ -672,6 +677,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         is_mla_backend: Optional[bool] = False,
     ):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+        self._stopped = False
+        self._worker_threads: List[threading.Thread] = []
         self.enable_unified_memory = get_memory().enable_unified_memory
         self.kv_args.kv_data_mem_kinds = _normalize_kv_mem_kinds(
             getattr(self.kv_args, "kv_data_mem_kinds", None),
@@ -785,25 +792,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     "NIXL CP head-slice packing enabled: %d x 64 MiB",
                     len(self._cp_slice_pack_buffers),
                 )
-            for i, queue in enumerate(self.transfer_queues):
-                staging_buffer = (
-                    self._staging_ctx.buffers[i]
-                    if self.enable_staging and self._staging_ctx.buffers
-                    else None
-                )
-                # Bind to this rank's device: transfer_worker makes device calls
-                # (the DCP pack's stream switch) that would otherwise use device 0.
-                threading.Thread(
-                    target=run_on_device,
-                    args=(
-                        self.kv_args.gpu_id,
-                        self.transfer_worker,
-                        queue,
-                        staging_buffer,
-                        i,
-                    ),
-                    daemon=True,
-                ).start()
+            self._start_transfer_workers()
             self._start_bootstrap_thread()
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             if self.enable_staging:
@@ -814,6 +803,70 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
+
+    def _start_transfer_workers(self) -> None:
+        for i, queue in enumerate(self.transfer_queues):
+            staging_buffer = (
+                self._staging_ctx.buffers[i]
+                if self.enable_staging and self._staging_ctx.buffers
+                else None
+            )
+            # Bind to this rank's device: transfer_worker makes device calls
+            # (the DCP pack's stream switch) that would otherwise use device 0.
+            worker = threading.Thread(
+                target=run_on_device,
+                args=(
+                    self.kv_args.gpu_id,
+                    self.transfer_worker,
+                    queue,
+                    staging_buffer,
+                    i,
+                ),
+                daemon=True,
+            )
+            worker.start()
+            self._worker_threads.append(worker)
+
+    def teardown(self) -> None:
+        self._stop_worker_threads()
+        # A count left after every worker exited is a transfer that never settled;
+        # it may still be using the registered memory.
+        if any(count > 0 for count in self._staging_outstanding.values()):
+            raise RuntimeError("NIXL transfers have not settled; keeping resources")
+        # Deregisters every buffer and drops every prepared list and peer.
+        self.transport.close()
+        # Dropping the transport releases its agent, and with it the transport's
+        # GPU context; the next role creates its own.
+        self.transport = None
+        # These own buffers registered through _register_staging_memory.
+        self._kv_packers = []
+        self._cp_slice_pack_buffers = []
+        self._dcp_pack_buffers = None
+        # destroy() closes every socket of the context; term() would block on them.
+        self._zmq_ctx.destroy(linger=0)
+        if isinstance(self.request_status, PPConsensusStore):
+            self.request_status.close()
+        logger.info(
+            "NixlKVManager torn down (was role=%s)", self.disaggregation_mode.value
+        )
+
+    def _stop_worker_threads(self) -> None:
+        self._stopped = True
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            # FastQueue.get() has no timeout; a None sentinel wakes each worker.
+            for queue in self.transfer_queues:
+                queue.put(None)
+        else:
+            # Not joined: it touches neither the transport nor these sockets;
+            # a health probe in flight can outlast the join budget.
+            self._heartbeat_shutdown.set()
+        # A ZMQ socket must not be closed under a thread that is still polling it.
+        deadline = time.monotonic() + NIXL_TEARDOWN_JOIN_TIMEOUT_S
+        for worker in self._worker_threads:
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if any(worker.is_alive() for worker in self._worker_threads):
+            raise RuntimeError("NIXL worker threads did not stop; keeping resources")
+        self._worker_threads = []
 
     def _prepared_state_component_indices(self, backend: str) -> frozenset[int]:
         if get_device().device != "cuda" or backend != "UCX":
@@ -1138,9 +1191,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         Started unconditionally: KV_STATUS carries prefill-side transfer results,
         which are independent of staging and deferred KV release."""
 
+        recv = self._make_worker_recv(self.server_socket)
+
         def decode_listener_thread():
-            while True:
-                msg = self.server_socket.recv_multipart()
+            while not self._stopped:
+                msg = recv()
+                if msg is None:
+                    continue
                 if msg[0] == CHUNK_READY_TAG:
                     chunk = legacy.parse_chunk_ready(msg)
                     if chunk is not None:
@@ -1165,7 +1222,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     msg[0][:20],
                 )
 
-        threading.Thread(target=decode_listener_thread, daemon=True).start()
+        listener = threading.Thread(target=decode_listener_thread, daemon=True)
+        listener.start()
+        self._worker_threads.append(listener)
 
     def _prefetch_staging_reqs(self, room: int, upto_tokens: Optional[int] = None):
         """Reserve staging for chunks up to the prefill bound, or the whole room."""
@@ -1714,7 +1773,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         device_bound = False
 
         while True:
-            kv_chunk: TransferKVChunk = queue.get()
+            kv_chunk: Optional[TransferKVChunk] = queue.get()
+            if kv_chunk is None:
+                return
             room = kv_chunk.room
             handles: List[Any] = []
             settle_timed_out = False
@@ -3802,7 +3863,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         def bootstrap_thread():
             """This thread recvs transfer info from the decode engine"""
-            while True:
+            while not self._stopped:
                 waiting_req_bytes = recv()
                 if waiting_req_bytes is None:
                     continue
@@ -3869,7 +3930,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 raise
 
-        threading.Thread(target=bootstrap_thread_guarded).start()
+        bootstrapper = threading.Thread(target=bootstrap_thread_guarded)
+        bootstrapper.start()
+        self._worker_threads.append(bootstrapper)
 
     def build_receiver_registration_message(self) -> List[bytes]:
         packed_kv_data_ptrs = b"".join(

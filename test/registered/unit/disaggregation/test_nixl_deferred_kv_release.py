@@ -21,13 +21,14 @@ from test_deferred_decode_kv_release import (
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl import conn as nixl_conn
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import attach_nixl_transport
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 ROOM = 11
 DECODE_IP = "10.0.0.3"
@@ -156,6 +157,23 @@ class TestNixlAbortNotification(
             [(ROOM, AckTarget(DECODE_IP, DECODE_PORT, ABORT_GENERATION))],
         )
         self.assertEqual(manager._deferred_ack_targets, {})
+
+    def test_role_switch_teardown_refuses_a_transfer_the_worker_gave_up_on(self):
+        manager = _manager()
+        self._provoke_worker_failure(manager)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.transfer_queues = []
+        manager._worker_threads = []
+        manager._stopped = False
+        manager._kv_packers = []
+        manager._cp_slice_pack_buffers = []
+        manager._dcp_pack_buffers = None
+        manager._zmq_ctx = MagicMock()
+        manager.transport = transport = MagicMock()
+
+        with self.assertRaisesRegex(RuntimeError, "not settled"):
+            manager.teardown()
+        transport.close.assert_not_called()
 
     def _prepare_worker(self, manager, num_peers: int) -> None:
         """Wire transfer_worker to MLA decode peers over the prepped path."""

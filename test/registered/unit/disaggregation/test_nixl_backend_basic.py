@@ -1615,6 +1615,10 @@ class TestNixlPrefillComplete(CustomTestCase):
     def test_send_while_bootstrapping_is_queued_on_the_bootstrap_thread(self):
         mgr = object.__new__(NixlKVManager)
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
+        # __init__ normally sets these; the bootstrap thread is tracked for
+        # teardown, so a partial manager that starts it must provide them.
+        mgr._stopped = False
+        mgr._worker_threads = []
         mgr.request_status = {1: KVPoll.Bootstrapping, 2: KVPoll.WaitingForInput}
         mgr.transfer_infos = {2: {"agent": SimpleNamespace(dst_port=7)}}
         mgr.req_to_decode_prefix_len = {}
