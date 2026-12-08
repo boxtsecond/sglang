@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
-import threading
 import uuid
+from contextvars import ContextVar
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import msgspec
@@ -101,12 +101,18 @@ class NixlHandle(Handle):
         remote: Optional[NixlRemoteBuffers] = None,
     ):
         self.remote = remote
-        self.posting_thread = threading.get_ident() if remote is not None else None
         self.xfer = xfer
         # Set once final; a handle that never posted starts final.
         self.result = result
         # What NIXL raised creating, posting or polling this transfer, if anything.
         self.error = error
+
+
+# A helper can post part of a chunk and raise before returning those handles.
+# Keep the recovery list scoped to this dequeue, even if a room ID is reused.
+chunk_posts: ContextVar[Optional[List[NixlHandle]]] = ContextVar(
+    "nixl_chunk_posts", default=None
+)
 
 
 class _Layout(msgspec.Struct, frozen=True):
@@ -510,6 +516,9 @@ class NixlTransport(Transport):
         else:
             handle = NixlHandle(xfer=xfer, remote=remote)
             remote.pending_writes.add(handle)
+            posts = chunk_posts.get()
+            if posts is not None:
+                posts.append(handle)
         # The NIXL Python API raises on a failed post rather than returning "ERR".
         try:
             state = self._agent.transfer(xfer)
@@ -522,18 +531,6 @@ class NixlTransport(Transport):
         handle.result = Result(Status.FAILED, reason=reason)
         handle.error = error
         return handle
-
-    def pending_for_worker(self, peers: Iterable[str]) -> List[NixlHandle]:
-        # A multi-segment helper may raise before returning its earlier handles
-        # to the worker. Recover those handles at the failure barrier.
-        worker = threading.get_ident()
-        return [
-            handle
-            for name in peers
-            if (peer := self._remotes.get(name)) is not None and peer.pending_writes
-            for handle in peer.pending_writes.copy()
-            if handle.posting_thread == worker
-        ]
 
     def status(self, handle: NixlHandle) -> Result:
         if handle.result is not None:

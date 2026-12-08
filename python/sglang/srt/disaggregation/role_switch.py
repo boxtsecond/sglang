@@ -10,15 +10,18 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
+from sglang.srt.managers import disagg_service
 from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
     ListKind,
     assert_empty,
 )
-from sglang.srt.runtime_context import get_context, get_device, get_disagg
+from sglang.srt.runtime_context import get_context, get_device, get_disagg, get_serving
 from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
@@ -142,7 +145,7 @@ def handle_pd_role_switch(
         try:
             teardown_disaggregation(scheduler)
             scheduler.gc_controller.on_cache_reset()
-            get_context().override("role_switch.flip", disaggregation_mode=new_role)
+            _set_disaggregation_role(scheduler, new_role)
             scheduler.init_disaggregation()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
@@ -177,6 +180,23 @@ def handle_pd_role_switch(
         return _fail(f"role switch raised: {e}")
     finally:
         scheduler._pd_role_switch_in_progress = False
+
+
+def _set_disaggregation_role(scheduler: Scheduler, new_role: str) -> None:
+    fields = {"disaggregation_mode": new_role}
+    if envs.SGLANG_RUST_SERVER.get() and disagg_service.rust_server_serves_kv_bootstrap(
+        get_disagg().disaggregation_transfer_backend
+    ):
+        # Prefill registers locally. Decode uses the launch-time default for
+        # requests that omit the remote prefill port.
+        fields["disaggregation_bootstrap_port"] = (
+            get_serving().port
+            if new_role == "prefill"
+            else resolution_result(
+                scheduler.server_args, "disaggregation_bootstrap_port"
+            )
+        )
+    get_context().override("role_switch.flip", **fields)
 
 
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:

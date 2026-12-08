@@ -217,8 +217,7 @@ pub struct ServerArgs {
     /// Streamed `/generate` frames carry per-step deltas instead of cumulative
     /// text. Matches the Python `TokenizerManager`.
     pub incremental_streaming_output: bool,
-    /// PD-disaggregation role. (On prefill, the KV bootstrap registry is mounted
-    /// on the api router — see [`Self::enable_pd_bootstrap`].)
+    /// Initial PD-disaggregation role. See [`Self::enable_pd_bootstrap`].
     pub disaggregation_mode: DisaggregationMode,
     /// The resolved Python `ModelConfig`, attached at handoff time.
     pub model_config: ModelConfig,
@@ -641,6 +640,9 @@ impl std::fmt::Debug for ApiKeys {
 #[serde(default)]
 pub struct DeploymentInfo {
     pub disaggregation_bootstrap_port: Option<u16>,
+    /// The transfer backend runs its own KV bootstrap server.
+    #[serde(skip_serializing)]
+    pub external_kv_bootstrap: bool,
     pub node_rank: u32,
     pub nnodes: u32,
     pub dp_size: u32,
@@ -1439,14 +1441,13 @@ impl ServerArgs {
         self.disaggregation_mode != DisaggregationMode::Null
     }
 
-    /// Serve the PD KV bootstrap registry on the api listener: every prefill
-    /// rust server hosts it, unconditionally — no extra topology gating. KV
-    /// managers and decode nodes reach the registry at the resolved
-    /// `disaggregation_bootstrap_port`, which rust-server mode aliases to the
-    /// api port, so whichever prefill server that port names is the one that
-    /// receives the registrations.
+    /// A decode-start listener must already host the registry when its
+    /// scheduler rebuilds as prefill and registers its ranks.
     pub fn enable_pd_bootstrap(&self) -> bool {
         self.disaggregation_mode == DisaggregationMode::Prefill
+            || (self.disaggregation_mode == DisaggregationMode::Decode
+                && self.deployment_info.enable_pd_role_switch
+                && !self.deployment_info.external_kv_bootstrap)
     }
 
     /// Whether the served model is multimodal, from the scheduler's config. See

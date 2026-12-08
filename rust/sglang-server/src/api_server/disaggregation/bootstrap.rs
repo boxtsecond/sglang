@@ -1,7 +1,7 @@
 //! PD KV bootstrap registry — rust port of Python `CommonKVBootstrapServer` (shared by all
 //! transfer backends): prefill ranks PUT `/route`, decode ranks GET routes and the `-1`-sentinel
 //! topology, the PD router tracks per-room dp ranks; the wire format is Python-owned parity.
-//! Mounted on the prefill api listener (bootstrap port = api port) before `init_disaggregation`.
+//! Mounted before `init_disaggregation` on API listeners that can serve prefill.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -148,7 +148,6 @@ struct Topology {
     /// Keyed `(dp_group, attn_cp_rank, attn_tp_rank, pp_rank)` — the flat form
     /// of Python's nested `prefill_port_table` dicts.
     prefill_ranks: HashMap<(i64, i64, i64, i64), PrefillRankInfo>,
-    registered_count: i64,
 }
 
 impl Topology {
@@ -165,7 +164,7 @@ impl Topology {
 
     fn is_ready(&self) -> bool {
         self.expected()
-            .is_some_and(|expected| self.registered_count >= expected)
+            .is_some_and(|expected| self.prefill_ranks.len() as i64 >= expected)
     }
 
     /// The state entries every pipeline stage registers alike, if so (Python
@@ -281,12 +280,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
     let mut state_wire_mismatch = false;
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
-        wire_mismatch = topo.registered_count > 0
+        wire_mismatch = !topo.prefill_ranks.is_empty()
             && (topo.transfer_backend != body.transfer_backend
                 || topo.header_vers != body.header_vers
                 || topo.transport_vers != body.transport_vers);
         layout_mismatch =
-            topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
+            !topo.prefill_ranks.is_empty() && topo.dsv41_spec_layout != body.dsv41_spec_layout;
         spec_mismatch = topo.spec_kv_layout.is_some()
             && body.spec_kv_layout.is_some()
             && topo.spec_kv_layout != body.spec_kv_layout;
@@ -338,7 +337,6 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
                 pd_incarnation: body.pd_incarnation.clone(),
             },
         );
-        topo.registered_count += 1;
         topo
     });
 
@@ -375,7 +373,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         pp = body.pp_rank,
         rank_ip = %body.rank_ip,
         rank_port = body.rank_port,
-        registered = topo.registered_count,
+        registered = topo.prefill_ranks.len(),
         expected = topo.expected(),
         "registered prefill bootstrap rank"
     );
@@ -403,7 +401,7 @@ async fn route_get(
     let topo = state.topology.load();
     // Python checks readiness in both branches; hoisted, same behavior.
     if !topo.is_ready() {
-        let registered_count = topo.registered_count;
+        let registered_count = topo.prefill_ranks.len();
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             &format!(
@@ -723,6 +721,43 @@ mod tests {
     }
 
     #[test]
+    fn decode_start_accepts_prefill_registration_when_role_switch_is_enabled() {
+        let mut args = test_server_args(DisaggregationMode::Decode);
+        args.deployment_info.enable_pd_role_switch = true;
+        let (_rt, addr) = start_runtime(args);
+        assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+        let registration = put_route(serde_json::json!({"pd_incarnation": "rebuilt"}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&registration)).0, 200);
+        assert_eq!(request(addr, "GET", SENTINEL, None).0, 200);
+        let path = "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
+        let (status, body) = request(addr, "GET", path, None);
+        assert_eq!(status, 200);
+        let rank: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rank["pd_incarnation"], "rebuilt");
+    }
+
+    #[test]
+    fn replaced_rank_does_not_count_twice_toward_readiness() {
+        let (_rt, addr) = start_on_free_port();
+        for (port, incarnation) in [(17000, "first"), (17001, "replacement")] {
+            let rank0 = put_route(serde_json::json!({
+                "attn_tp_size": 2, "rank_port": port, "pd_incarnation": incarnation,
+            }));
+            assert_eq!(request(addr, "PUT", "/route", Some(&rank0)).0, 200);
+            assert_eq!(request(addr, "GET", SENTINEL, None).0, 503);
+        }
+        let rank1 = put_route(serde_json::json!({"attn_tp_size": 2, "attn_tp_rank": 1}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&rank1)).0, 200);
+        assert_eq!(request(addr, "GET", SENTINEL, None).0, 200);
+        let path = "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
+        let (status, body) = request(addr, "GET", path, None);
+        assert_eq!(status, 200);
+        let rank: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(rank["rank_port"], 17001);
+        assert_eq!(rank["pd_incarnation"], "replacement");
+    }
+
+    #[test]
     fn dspark_layout_round_trip_and_rank_mismatch() {
         let (_rt, addr) = start_on_free_port();
         let layout = serde_json::json!({"num_draft_tokens": 6, "state_item_lens": [[4096]]});
@@ -931,22 +966,20 @@ mod tests {
         assert_eq!(result, serde_json::json!({"42": 3}));
     }
 
-    /// The registry mounts only on prefill (`enable_pd_bootstrap()`): a
-    /// non-prefill server must 404 the bootstrap routes rather than host an
-    /// empty replica — that replica would answer 503 "not registered" forever,
-    /// hiding a misdirected decode/router behind its retry loop.
+    /// A server that cannot become prefill returns 404 for a misdirected
+    /// bootstrap request so the client does not retry an empty registry.
     #[test]
-    fn routes_absent_off_prefill() {
-        let (_rt, addr) = start_runtime(test_server_args(DisaggregationMode::Null));
-
-        let (status, _) = request(addr, "GET", SENTINEL, None);
-        assert_eq!(status, 404);
-        let (status, _) = request(
-            addr,
-            "PUT",
-            "/route",
-            Some(&put_route(serde_json::json!({}))),
-        );
-        assert_eq!(status, 404);
+    fn routes_absent_when_server_cannot_become_prefill() {
+        for (mode, switchable) in [
+            (DisaggregationMode::Decode, false),
+            (DisaggregationMode::Null, true),
+        ] {
+            let mut args = test_server_args(mode);
+            args.deployment_info.enable_pd_role_switch = switchable;
+            let (_rt, addr) = start_runtime(args);
+            assert_eq!(request(addr, "GET", SENTINEL, None).0, 404);
+            let registration = put_route(serde_json::json!({}));
+            assert_eq!(request(addr, "PUT", "/route", Some(&registration)).0, 404);
+        }
     }
 }

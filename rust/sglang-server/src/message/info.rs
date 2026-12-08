@@ -92,6 +92,10 @@ impl ServerInfo {
     /// over them.
     pub(crate) fn to_json(&self) -> serde_json::Result<serde_json::Value> {
         let mut body = (*self.launch_fields).clone();
+        // HTTP routers discover the bootstrap port at the top level.
+        if let Some(port) = self.deployment_info.disaggregation_bootstrap_port {
+            body.insert("disaggregation_bootstrap_port".into(), port.into());
+        }
         if let serde_json::Value::Object(fields) = serde_json::to_value(self)? {
             body.extend(fields);
         }

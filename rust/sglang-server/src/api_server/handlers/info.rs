@@ -3,6 +3,7 @@
 
 use sglang_api_types::api::v1 as api;
 
+use crate::message::config::DisaggregationMode;
 use crate::message::ids::Rid;
 use crate::message::info::{DpListener, InternalState, ModelInfo, ServerInfo};
 use crate::message::io_struct::{ControlRequest, GetHiCacheL3LayoutReq, GetInternalStateReq};
@@ -110,6 +111,14 @@ impl CoreHandle {
             Vec::new()
         };
         dp_listeners.sort_by_key(|listener| listener.dp_rank);
+        let mut deployment_info = metadata.deployment_info.clone();
+        if facts.disaggregation_mode == DisaggregationMode::Prefill
+            && !deployment_info.external_kv_bootstrap
+        {
+            // Each DP listener serves its own registry. Decode instead reports
+            // its configured default port for contacting a remote prefill.
+            deployment_info.disaggregation_bootstrap_port = Some(metadata.port);
+        }
         Ok(ServerInfo {
             launch_fields: metadata.launch_server_info.clone(),
             model_path: facts.model_path.clone(),
@@ -129,7 +138,7 @@ impl CoreHandle {
             disaggregation_mode: facts.disaggregation_mode,
             allow_auto_truncate: metadata.allow_auto_truncate,
             skip_tokenizer_init: metadata.skip_tokenizer_init,
-            deployment_info: metadata.deployment_info.clone(),
+            deployment_info,
             dp_listeners,
         })
     }
@@ -299,6 +308,53 @@ mod tests {
         bytes::Bytes::from(
             rmp_serde::to_vec_named(&serde_json::json!({ "internal_state": {} })).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn bootstrap_discovery_follows_the_live_role_and_listener_port() {
+        for external in [false, true] {
+            let (handle, intake_rx) = handle_with_metadata(CoreMetadata {
+                port: 30002,
+                disaggregation_mode: DisaggregationMode::Decode,
+                deployment_info: crate::message::config::DeploymentInfo {
+                    disaggregation_bootstrap_port: Some(8998),
+                    external_kv_bootstrap: external,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            for role in [DisaggregationMode::Prefill, DisaggregationMode::Decode] {
+                handle.inner.frontend.invalidate();
+                let reply = bytes::Bytes::from(
+                    rmp_serde::to_vec_named(&serde_json::json!({
+                        "internal_state": {
+                            "model_path": "model", "served_model_name": "model",
+                            "disaggregation_mode": role
+                        }
+                    }))
+                    .unwrap(),
+                );
+                let (info, ()) = tokio::join!(handle.server_info(), async {
+                    answer_local_control(&intake_rx, empty_internal_state_reply()).await;
+                    answer_local_control(&intake_rx, reply).await;
+                });
+                let info = info.unwrap();
+                let expected = if role == DisaggregationMode::Prefill && !external {
+                    30002
+                } else {
+                    8998
+                };
+                assert_eq!(info.disaggregation_mode, role);
+                assert_eq!(
+                    info.deployment_info.disaggregation_bootstrap_port,
+                    Some(expected)
+                );
+                assert_eq!(
+                    info.to_json().unwrap()["disaggregation_bootstrap_port"],
+                    expected
+                );
+            }
+        }
     }
 
     fn assert_uuid_v4(id: &str) {

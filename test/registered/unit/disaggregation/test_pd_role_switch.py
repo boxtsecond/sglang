@@ -11,6 +11,7 @@ from sglang.srt.disaggregation.nixl import conn as nixl_conn  # noqa: E402
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.environ import envs  # noqa: E402
+from sglang.srt.managers import disagg_service  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
     PdRoleSwitchReqInput,
 )
@@ -42,12 +43,13 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def tearDown(self):
         rc.reset_context()
 
-    def _scheduler(self, mode, *, enable=True, idle=True):
+    def _scheduler(self, mode, *, enable=True, idle=True, **config):
         s = Scheduler.__new__(Scheduler)
         sa = ServerArgs(
             model_path="dummy",
             disaggregation_mode=mode.value,
             enable_pd_role_switch=enable,
+            **config,
         )
         rc.get_context().set_server_args(sa)
         s.server_args = sa
@@ -192,6 +194,45 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.init_disaggregation.assert_not_called()
         self.assertEqual(s.disaggregation_mode, DisaggregationMode.PREFILL)
 
+    def test_bootstrap_port_follows_the_role_that_serves_it(self):
+        for rust, registry, configured, prefill_port in (
+            (True, True, {}, 30002),
+            (True, True, {"disaggregation_bootstrap_port": 8996}, 30002),
+            (True, False, {"disaggregation_bootstrap_port": 8996}, 8996),
+            (False, True, {"disaggregation_bootstrap_port": 8996}, 8996),
+        ):
+            with (
+                self.subTest(rust=rust, registry=registry, configured=configured),
+                envs.SGLANG_RUST_SERVER.override(rust),
+                patch.object(
+                    disagg_service,
+                    "rust_server_serves_kv_bootstrap",
+                    return_value=registry,
+                ),
+            ):
+                scheduler = self._scheduler(
+                    DisaggregationMode.DECODE,
+                    port=30002,
+                    disaggregation_transfer_backend="nixl",
+                    **configured,
+                )
+                decode_port = configured.get("disaggregation_bootstrap_port", 8998)
+                self.assertEqual(
+                    rc.get_disagg().disaggregation_bootstrap_port, decode_port
+                )
+                ports_at_rebuild = []
+                scheduler.init_disaggregation.side_effect = lambda: (
+                    ports_at_rebuild.append(
+                        rc.get_disagg().disaggregation_bootstrap_port
+                    )
+                )
+                for role in ("prefill", "decode"):
+                    out = Scheduler.handle_pd_role_switch(
+                        scheduler, PdRoleSwitchReqInput(new_role=role)
+                    )
+                    self.assertTrue(out.success, out.message)
+                self.assertEqual(ports_at_rebuild, [prefill_port, decode_port])
+
 
 class TestPdRoleSwitchStartupValidation(unittest.TestCase):
     """--enable-pd-role-switch only rebuilds the small role-specific disagg
@@ -268,6 +309,40 @@ class TestPdRoleSwitchStartupValidation(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             self._run(self._sa(speculative_algorithm="EAGLE"))
         self.assertIn("speculative decoding", str(ctx.exception))
+
+    def test_rust_plain_dp_replicas_rejected_for_prefill_capable_launches(self):
+        def check(mode, *, switch=False, dp_size=2, tp_size=1, attn_dp_size=1):
+            sa = ServerArgs(
+                model_path="dummy",
+                served_model_name="model",
+                disaggregation_mode=mode,
+                disaggregation_transfer_backend="nixl",
+                enable_pd_role_switch=switch,
+                dp_size=dp_size,
+                tp_size=tp_size,
+                attn_dp_size=attn_dp_size,
+                chunked_prefill_size=0,
+            )
+            sa.check_server_args()
+
+        with envs.SGLANG_RUST_SERVER.override(True):
+            with (
+                self.subTest("plain Rust prefill"),
+                self.assertRaisesRegex(ValueError, "every replica registers"),
+            ):
+                check("prefill")
+            with (
+                self.subTest("Rust switchable decode"),
+                self.assertRaisesRegex(ValueError, "every replica registers"),
+            ):
+                check("decode", switch=True)
+            with self.subTest("fixed Rust decode"):
+                check("decode")
+            with self.subTest("Rust attention DP switchable decode"):
+                check("decode", switch=True, dp_size=1, tp_size=2, attn_dp_size=2)
+
+        with self.subTest("Python switchable decode"):
+            check("decode", switch=True)
 
 
 # --- teardown: transfer-worker thread-leak fix + prefix-cache release (radix ON) ---

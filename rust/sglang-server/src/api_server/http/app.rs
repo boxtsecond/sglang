@@ -253,7 +253,7 @@ pub async fn serve(
     // runs before decompression, so an unauthenticated body is never inflated.
     app = auth::apply(app, &server_args.api_keys);
 
-    // Prefill-only KV bootstrap registry. Merged AFTER `with_state` — its
+    // KV bootstrap registry for prefill and switchable decode. Merged AFTER `with_state` — its
     // router carries its own Arc<Registry> state, so it cannot merge into the
     // Router<Arc<AppState>> above — and before `log::apply`, so bootstrap traffic
     // shows in the access log.

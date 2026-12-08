@@ -33,6 +33,7 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 ROOM = 11
+SECOND_ROOM = ROOM + 1
 DECODE_IP = "10.0.0.3"
 DECODE_PORT = 6000
 
@@ -65,9 +66,9 @@ def _manager(
     return manager
 
 
-def _chunk() -> TransferKVChunk:
+def _chunk(room: int = ROOM) -> TransferKVChunk:
     return TransferKVChunk(
-        room=ROOM,
+        room=room,
         prefill_kv_indices=np.array([1], dtype=np.int32),
         index_slice=slice(0, 1),
         is_last_chunk=False,
@@ -394,6 +395,46 @@ class TestNixlAbortNotification(
                 manager._stale_peers.update(manager._peers)
                 manager._reap_stale_peers()
                 self.assertEqual(set(manager._peers), {unsafe})
+
+    def test_next_chunk_owns_only_its_own_failure_after_a_rejected_post(self):
+        """A later room can fail before its first post on the same worker and peer."""
+        manager = _manager(status=KVPoll.Transferring)
+        self._prepare_worker(manager, num_peers=1)
+        manager.pd_incarnation = "switchable-prefill"
+        peer = manager._peers["decode-0"]
+        peer.remote.pending_writes = set()
+        manager.request_status[SECOND_ROOM] = KVPoll.WaitingForInput
+        first = manager.transfer_infos[ROOM]["decode-0"]
+        manager.transfer_infos[SECOND_ROOM] = {
+            "decode-0": SimpleNamespace(
+                room=SECOND_ROOM,
+                is_dummy=False,
+                agent_name="decode-0",
+                dst_kv_indices=first.dst_kv_indices,
+            )
+        }
+        # The first room's post is rejected; the second cannot create its transfer.
+        self.agent.make_prepped_xfer.side_effect = [object(), None]
+        self.agent.transfer.side_effect = nixl_conn._NIXL_TRANSPORT_ERRORS[0](
+            "NIXL_ERR_BACKEND"
+        )
+        chunks = iter((_chunk(ROOM), _chunk(SECOND_ROOM), None))
+
+        manager.transfer_worker(SimpleNamespace(get=lambda: next(chunks)))
+
+        self.assertEqual(self.agent.transfer.call_count, 1)
+        notified = [
+            call.kwargs["bootstrap_room"]
+            for call in manager.conclude_failure.call_args_list
+        ]
+        self.assertEqual(notified, [ROOM, SECOND_ROOM])
+        self.assertEqual(manager.check_status(SECOND_ROOM), KVPoll.Failed)
+        self.assertEqual(manager._staging_outstanding[SECOND_ROOM], 0)
+        self.assertEqual(manager._staging_outstanding[ROOM], 0)
+        # The rejected write stays unprovable, so the peer and its handle stay.
+        self.assertTrue(manager._unproven_writes)
+        self.assertIn("decode-0", manager._peers)
+        self.assertEqual(len(peer.remote.pending_writes), 1)
 
 
 if __name__ == "__main__":

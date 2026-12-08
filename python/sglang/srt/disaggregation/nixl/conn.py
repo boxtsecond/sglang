@@ -66,6 +66,7 @@ from sglang.srt.disaggregation.nixl.transport import (
     NixlTransport,
     Registration,
     StridedRun,
+    chunk_posts,
 )
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import (
@@ -1876,6 +1877,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             settle_timed_out = False
             room_transfer_infos = None
             claimed_peers: Tuple[str, ...] = ()
+            posted: List[NixlHandle] = []
+            posts_token = chunk_posts.set(posted)
             try:
                 if room not in self.request_status:
                     logger.debug(
@@ -2248,13 +2251,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # leaves the handles posted so far running, so settle here too
                 # rather than only after the barrier.
                 notify = False
-                if (
-                    self.pd_incarnation or self._peer_generations
-                ) and room_transfer_infos:
+                if posted:
                     known = set(handles)
-                    for handle in self.transport.pending_for_worker(
-                        room_transfer_infos
-                    ):
+                    for handle in posted:
                         if handle not in known and (
                             not isinstance(e, _NixlPostError) or handle.result is None
                         ):
@@ -2298,6 +2297,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # room_transfer_infos survives the sender's clear() of this room.
                 self._reload_invalidated_peers(room_transfer_infos or {})
             finally:
+                chunk_posts.reset(posts_token)
                 self._release_peer_writes(claimed_peers)
                 self._reap_stale_peers()
 

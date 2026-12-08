@@ -374,7 +374,10 @@ def check_server_args(server_args: Any):
     # plain DP replicas all register with the --port listener.
     if (
         envs.SGLANG_RUST_SERVER.get()
-        and cfg.disaggregation_mode == "prefill"
+        and (
+            cfg.disaggregation_mode == "prefill"
+            or (cfg.disaggregation_mode == "decode" and cfg.enable_pd_role_switch)
+        )
         and cfg.dp_size > 1
         and not attn_dp_enabled_of(cfg)
     ):
@@ -382,8 +385,9 @@ def check_server_args(server_args: Any):
             f"SGLANG_RUST_SERVER prefill does not support --dp-size {cfg.dp_size} "
             "replicas: every replica registers its KV bootstrap rows with the "
             "--port listener, so the other replicas' listeners advertise "
-            "registries that never become ready. Launch one prefill server per "
-            "replica, or unset SGLANG_RUST_SERVER."
+            "registries that never become ready. This also applies to decode "
+            "with --enable-pd-role-switch. Launch one prefill server per replica, "
+            "or unset SGLANG_RUST_SERVER."
         )
 
     if cfg.disable_multimodal and cfg.enable_multimodal:

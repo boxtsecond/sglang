@@ -23,6 +23,7 @@ from sglang.srt.entrypoints.v1_loads import (
     _num_accelerators_per_dp_rank,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.disagg_service import rust_server_serves_kv_bootstrap
 from sglang.srt.managers.load_snapshot import ShmLoadSnapshotWriter
 from sglang.srt.managers.utils import compute_num_reserved_tokens
 from sglang.srt.mem_cache.hicache_storage import PoolName
@@ -96,6 +97,16 @@ def _build_server_args(
     }[get_disagg().disaggregation_mode]
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
+        "external_kv_bootstrap": (
+            get_disagg().disaggregation_mode == "prefill"
+            or (
+                get_disagg().disaggregation_mode == "decode"
+                and get_disagg().enable_pd_role_switch
+            )
+        )
+        and not rust_server_serves_kv_bootstrap(
+            get_disagg().disaggregation_transfer_backend
+        ),
         "node_rank": get_parallel().node_rank,
         "nnodes": get_parallel().nnodes,
         "dp_size": get_parallel().num_dp_ranks,
