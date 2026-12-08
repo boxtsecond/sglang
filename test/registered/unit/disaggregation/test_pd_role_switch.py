@@ -27,8 +27,6 @@ from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
-SECOND_NS = 1_000_000_000
-
 
 class TestHandlePdRoleSwitch(unittest.TestCase):
     """Cover the control-plane contract of Scheduler.handle_pd_role_switch.
@@ -275,7 +273,9 @@ class TestPdRoleSwitchStartupValidation(unittest.TestCase):
 # --- teardown: transfer-worker thread-leak fix + prefix-cache release (radix ON) ---
 import threading  # noqa: E402
 import time  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 
+import requests  # noqa: E402
 import zmq  # noqa: E402
 
 try:
@@ -711,7 +711,6 @@ class TestNixlRoleSwitchTeardown(CustomTestCase):
             with self.subTest(mode=mode):
                 mgr = self._make_manager(mode)
                 before = set(threading.enumerate())
-                heartbeat = None
                 if mode == DisaggregationMode.PREFILL:
                     mgr.transfer_queues = [FastQueue() for _ in range(2)]
                     mgr._start_transfer_workers()
@@ -721,17 +720,13 @@ class TestNixlRoleSwitchTeardown(CustomTestCase):
                     mgr.heartbeat_interval = 3600
                     mgr.connection_lock = threading.Lock()
                     mgr.prefill_info_table = {}
-                    heartbeat = mgr._start_heartbeat_checker_thread()
+                    mgr._start_heartbeat_checker_thread()
                 started = set(threading.enumerate()) - before
-                # teardown() joins only tracked threads;
-                # the heartbeat thread never touches the socket, so it is exempt.
-                self.assertEqual(started - {heartbeat}, set(mgr._worker_threads))
+                self.assertEqual(started, set(mgr._worker_threads))
                 time.sleep(0.1)  # let each worker park in recv or queue.get
                 self.assertTrue(all(thread.is_alive() for thread in started))
                 with patch.object(threading, "excepthook") as thread_crash:
                     mgr.teardown()
-                    if heartbeat is not None:
-                        heartbeat.join(timeout=5)
                 self.assertFalse(any(thread.is_alive() for thread in started))
                 thread_crash.assert_not_called()
 
@@ -744,6 +739,90 @@ class TestNixlRoleSwitchTeardown(CustomTestCase):
         self.assertEqual(len(mgr._worker_threads), 3)
         mgr.teardown()
         self.assertFalse(any(worker.is_alive() for worker in mgr._worker_threads))
+
+    def test_teardown_refuses_before_releasing_anything_after_unproven_writes(self):
+        mgr = self._make_manager(DisaggregationMode.PREFILL)
+        transport = mgr.transport
+        mgr._unproven_writes = True
+
+        with self.assertRaisesRegex(RuntimeError, "cannot prove"):
+            mgr.teardown()
+
+        self.assertEqual(transport.closed, 0)
+        self.assertIs(mgr.transport, transport)
+        self.assertFalse(mgr._zmq_ctx.closed)
+        mgr.request_status.close.assert_not_called()
+
+    def test_teardown_joins_a_heartbeat_still_inside_its_probe(self):
+        """A probe already sent cannot be interrupted. Teardown must wait for
+        it and the late failure result must not evict the pooled peer."""
+
+        class DelayedProbe(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.server.probe_entered.set()
+                self.server.release_probe.wait(timeout=10)
+                self.send_response(500)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), DelayedProbe)
+        httpd.probe_entered = threading.Event()
+        httpd.release_probe = threading.Event()
+        httpd_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        httpd_thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        mgr = self._make_manager(DisaggregationMode.DECODE)
+        addr = f"127.0.0.1:{httpd.server_address[1]}"
+        mgr.heartbeat_interval = 0.01
+        mgr.connection_lock = threading.Lock()
+        mgr.connection_pool = {
+            f"{addr}_0_0_0": [{"rank_ip": "127.0.0.1", "rank_port": 6000}]
+        }
+        mgr.prefill_info_table = {addr: object()}
+        mgr.addr_to_rooms_tracker = {}
+        mgr.heartbeat_failures = {}
+        mgr.max_failures = 1
+        mgr.session_pool_lock = threading.Lock()
+        session = requests.Session()
+        self.addCleanup(session.close)
+        mgr.session_pool = {addr: session}
+        mgr._on_heartbeat_success = MagicMock()
+        node_failure = MagicMock()
+        mgr._handle_node_failure = node_failure
+        heartbeat = mgr._start_heartbeat_checker_thread()
+        self.assertTrue(httpd.probe_entered.wait(timeout=5))
+
+        done = threading.Event()
+        errors = []
+
+        def run_teardown():
+            try:
+                mgr.teardown()
+            except BaseException as exc:  # pragma: no cover - assertion below
+                errors.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=run_teardown)
+        worker.start()
+        # Teardown has asked the heartbeat to stop and is now blocked joining it,
+        # which is still inside the probe: nothing may be released meanwhile.
+        self.assertTrue(mgr._heartbeat_shutdown.wait(timeout=5))
+        self.assertFalse(done.is_set())
+        httpd.release_probe.set()
+        self.assertTrue(done.wait(timeout=10))
+        worker.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertFalse(heartbeat.is_alive())
+        node_failure.assert_not_called()
+        self.assertEqual(mgr.heartbeat_failures, {})
+        self.assertIn(addr, mgr.session_pool)
+        self.assertIn(f"{addr}_0_0_0", mgr.connection_pool)
 
     def test_role_switch_gate_accepts_nixl(self):
         mgr = object.__new__(NixlKVManager)

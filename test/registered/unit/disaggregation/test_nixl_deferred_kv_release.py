@@ -5,6 +5,8 @@ bootstrap thread records the ACK target while a transfer is outstanding; only
 the worker can send that ACK after every handle reaches DONE.
 """
 
+import queue
+import threading
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
@@ -46,6 +48,12 @@ def _manager(
     manager._deferred_ack_targets = {}
     manager._deferred_ack_poisoned_rooms = set()
     manager._staging_outstanding = {}
+    manager._peer_registry_lock = threading.Lock()
+    manager._peer_writes = {}
+    manager._stale_peers = set()
+    manager._peer_generations = {}
+    manager._peer_reload_times = {}
+    manager.transfer_infos = {}
     manager.request_status = {} if status is None else {ROOM: status}
     manager._sent = []
     manager._send_abort_ack = lambda *args: manager._sent.append(args)
@@ -162,6 +170,57 @@ class TestNixlAbortNotification(
         manager = _manager()
         self._provoke_worker_failure(manager)
         manager.disaggregation_mode = DisaggregationMode.PREFILL
+        transfers = queue.Queue()
+        worker = threading.Thread(target=transfers.get, daemon=True)
+        manager.transfer_queues = [transfers]
+        manager._worker_threads = [worker]
+        worker.start()
+        self.addCleanup(transfers.put, None)
+        manager._stopped = False
+        manager._kv_packers = []
+        manager._cp_slice_pack_buffers = []
+        manager._dcp_pack_buffers = None
+        manager._zmq_ctx = MagicMock()
+        manager.transport = transport = MagicMock()
+
+        with self.assertRaisesRegex(RuntimeError, "cannot prove"):
+            manager.teardown()
+        self.assertTrue(manager._stopped)
+        self.assertFalse(worker.is_alive())
+        transport.close.assert_not_called()
+
+    def test_rejected_post_marks_writes_unproven_without_deferred_release(self):
+        """NIXL can put a rejected post on the wire in any ACK mode, so the
+        manager must keep its agent even without deferred decode KV release."""
+        manager = _manager(status=KVPoll.Transferring)
+        self._prepare_worker(manager, num_peers=2)
+        manager.enable_deferred_decode_kv_release = False
+        posts = iter(("PROC", nixl_conn._NIXL_TRANSPORT_ERRORS[0]("NIXL_ERR_BACKEND")))
+
+        def post(handle):
+            result = next(posts)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self.agent.transfer.side_effect = post
+        self.agent.check_xfer_state.return_value = "DONE"
+        queue = SimpleNamespace(
+            get=MagicMock(side_effect=(_chunk(), KeyboardInterrupt()))
+        )
+
+        with self.assertRaises(KeyboardInterrupt):
+            manager.transfer_worker(queue)
+
+        self.assertTrue(manager._unproven_writes)
+        # Room reuse and bookkeeping must never clear it.
+        manager._pop_staging_outstanding(ROOM)
+        manager.transfer_infos.clear()
+        manager.request_status.clear()
+        manager._deferred_ack_poisoned_rooms.clear()
+        self.assertTrue(manager._unproven_writes)
+
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.transfer_queues = []
         manager._worker_threads = []
         manager._stopped = False
@@ -170,16 +229,49 @@ class TestNixlAbortNotification(
         manager._dcp_pack_buffers = None
         manager._zmq_ctx = MagicMock()
         manager.transport = transport = MagicMock()
-
-        with self.assertRaisesRegex(RuntimeError, "not settled"):
+        with self.assertRaisesRegex(RuntimeError, "cannot prove"):
             manager.teardown()
         transport.close.assert_not_called()
+        manager._zmq_ctx.destroy.assert_not_called()
+
+    def test_failed_second_prepare_preserves_first_post_across_room_reuse(self):
+        manager = _manager(status=KVPoll.Transferring)
+        self._prepare_worker(manager, num_peers=1)
+        manager.pd_incarnation = "switchable-prefill"
+        remote = manager._peers["decode-0"].remote
+        remote.pending_writes = set()
+        self.agent.make_prepped_xfer.side_effect = [object(), None]
+        self.agent.transfer.return_value = "PROC"
+        self.agent.check_xfer_state.return_value = "PROC"
+        send_segment = manager.send_kvcache
+
+        def send_two_segments(*args):
+            first = send_segment(*args)
+            return first + send_segment(*args)
+
+        manager.send_kvcache = send_two_segments
+        chunks = iter((_chunk(), _chunk(), None))
+        with patch.object(nixl_conn, "NIXL_ERR_SETTLE_TIMEOUT_S", 0):
+            manager.transfer_worker(SimpleNamespace(get=lambda: next(chunks)))
+        manager.request_status.clear()
+        manager.update_status(ROOM, KVPoll.WaitingForInput)
+        self.assertTrue(manager._unproven_writes)
+        self.assertEqual(len(remote.pending_writes), 1)
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.transfer_queues = []
+        manager._worker_threads = []
+        with self.assertRaisesRegex(RuntimeError, "cannot prove"):
+            manager.teardown()
+        self.agent.deregister_memory.assert_not_called()
 
     def _prepare_worker(self, manager, num_peers: int) -> None:
         """Wire transfer_worker to MLA decode peers over the prepped path."""
         manager.enable_staging = False
         manager._staging_ctx = None
         manager._staging_outstanding = defaultdict(int)
+        manager._prepared_state_plans = {}
+        manager._state_layout_rejections = {}
+        manager._slice_dst = {}
         manager.exceptions = {}
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
@@ -262,6 +354,46 @@ class TestNixlAbortNotification(
         manager.conclude_failure.assert_called_once()
         self.assertEqual(manager._staging_outstanding[ROOM], 0)
         self.assertEqual(manager._sent, [])
+
+    def test_mixed_room_retires_only_the_peer_whose_write_reached_done(self):
+        """An uncertain post or poll must not pin the other peer in the room."""
+        for failure, unsafe in (("post", "decode-1"), ("poll", "decode-0")):
+            with self.subTest(failure=failure):
+                manager = _manager(enabled=False, status=KVPoll.Transferring)
+                self._prepare_worker(manager, num_peers=2)
+                for name, peer in manager._peers.items():
+                    manager._peer_generations[(name, 0)] = (1, name)
+                    peer.remote.pending_writes = set()
+
+                # Give each NIXL transfer the name of its destination.
+                self.agent.make_prepped_xfer.side_effect = ["decode-0", "decode-1"]
+                if failure == "post":
+                    self.agent.transfer.side_effect = [
+                        "PROC",
+                        nixl_conn._NIXL_TRANSPORT_ERRORS[0]("NIXL_ERR_BACKEND"),
+                    ]
+                    self.agent.check_xfer_state.return_value = "DONE"
+                else:
+                    self.agent.transfer.return_value = "PROC"
+                    states = iter(["PROC", "DONE"])
+                    self.agent.check_xfer_state.side_effect = lambda name: (
+                        "ERR" if name == unsafe else next(states)
+                    )
+                queue = SimpleNamespace(get=MagicMock(side_effect=(_chunk(), None)))
+                manager.transfer_worker(queue)
+
+                self.assertEqual(self.agent.transfer.call_count, 2)
+                self.assertTrue(manager._unproven_writes)
+                self.assertFalse(manager._peer_writes)
+                for name, peer in manager._peers.items():
+                    self.assertEqual(
+                        len(peer.remote.pending_writes), int(name == unsafe)
+                    )
+
+                manager.transfer_infos.clear()
+                manager._stale_peers.update(manager._peers)
+                manager._reap_stale_peers()
+                self.assertEqual(set(manager._peers), {unsafe})
 
 
 if __name__ == "__main__":

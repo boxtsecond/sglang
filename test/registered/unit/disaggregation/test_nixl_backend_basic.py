@@ -46,6 +46,18 @@ DONE = Result(Status.DONE)
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+def _attach_peer_registry(mgr):
+    """Peer lifetime state ``__init__`` would set; these fixtures use __new__."""
+    mgr._peer_registry_lock = threading.Lock()
+    mgr._peer_writes = {}
+    mgr._stale_peers = set()
+    mgr._peer_generations = {}
+    mgr._peer_reload_times = {}
+    mgr.pd_process_id = "test-process"
+    mgr.pd_role_generation = 1
+    return mgr
+
+
 class StagingFakeAgent:
     def __init__(self, register_result=None):
         self.register_result = (
@@ -319,7 +331,7 @@ class TestNixlTransferWorker(CustomTestCase):
             return DONE
 
         mgr.transport = SimpleNamespace(status=status)
-        return mgr
+        return _attach_peer_registry(mgr)
 
     def _make_chunk(self, room, prefill_kv_indices, is_last_chunk):
         return TransferKVChunk(
@@ -965,6 +977,8 @@ class TestNixlNodeFailure(CustomTestCase):
         }
         mgr.failure_records = {}
         mgr.failure_lock = threading.Lock()
+        # _start_heartbeat_checker_thread tracks the thread it starts.
+        mgr._worker_threads = []
         mgr.update_status = CommonKVManager.update_status.__get__(mgr, CommonKVManager)
         mgr.check_status = CommonKVManager.check_status.__get__(mgr, CommonKVManager)
         mgr.record_failure = CommonKVManager.record_failure.__get__(
@@ -1327,7 +1341,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
             mgr.decode_kv_args_table[name] = info
             mgr._peers[name] = mgr._import_peer(info)
             mgr._prepare_payload_xfer(info)
-        return mgr
+        return _attach_peer_registry(mgr)
 
     def test_failed_room_reloads_the_invalidated_peer_for_later_rooms(self):
         """A peer invalidated mid-room must serve later rooms again, even after
@@ -1523,11 +1537,14 @@ class TestNixlUnifiedMemory(CustomTestCase):
         )
         mgr._staging_keys = {}
         mgr._peers = {}
-        return mgr
+        return _attach_peer_registry(mgr)
 
     def _peer(self, mgr):
         return SimpleNamespace(
             agent_name="peer",
+            # A pre-role-switch decode registers no peer identity.
+            pd_process_id=None,
+            pd_role_generation=None,
             dst_dcp_size=1,
             dst_dcp_rank=0,
             unified_layout_error=None,
@@ -1555,13 +1572,24 @@ class TestNixlUnifiedMemory(CustomTestCase):
         message = mgr.build_receiver_registration_message()[1:]
         peer = KVArgsRegisterInfo.from_zmq(message)
         self.assertEqual(peer.dst_unified_layout, mgr._unified_wire_layout())
+        self.assertEqual(
+            (peer.pd_process_id, peer.pd_role_generation),
+            ("test-process", 1),
+        )
         mgr._validate_unified_peer(peer)
-        legacy = KVArgsRegisterInfo.from_zmq(message[:-1])
+        # A decode that predates both the unified layout and the identity.
+        legacy = KVArgsRegisterInfo.from_zmq(message[:-2])
         self.assertIsNone(legacy.dst_unified_layout)
+        self.assertIsNone(legacy.pd_process_id)
         with self.assertRaisesRegex(ValueError, "layout mismatch"):
             mgr._validate_unified_peer(legacy)
         mgr.enable_unified_memory = False
-        self.assertEqual(mgr.build_receiver_registration_message()[1:], message[:-1])
+        no_unified = mgr.build_receiver_registration_message()[1:]
+        # The unified-layout slot stays in place (empty) so the identity frame
+        # keeps its index and an older prefill reads no layout.
+        self.assertEqual(no_unified[-2], b"")
+        self.assertEqual(no_unified[:-2], message[:-2])
+        self.assertEqual(no_unified[-1], message[-1])
         mgr._validate_unified_peer(legacy)
         with self.assertRaisesRegex(ValueError, "layout mismatch"):
             mgr._validate_unified_peer(peer)

@@ -29,6 +29,8 @@ const ROOM_SHARD_COUNT: usize = 64;
 struct PrefillRankInfo {
     rank_ip: String,
     rank_port: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pd_incarnation: Option<String>,
 }
 
 /// Python's (`PrefillServerInfo`).
@@ -226,6 +228,8 @@ struct Route {
     rank_ip: String,
     #[serde(deserialize_with = "parse_int")]
     rank_port: i64,
+    #[serde(default)]
+    pd_incarnation: Option<String>,
     #[serde(deserialize_with = "parse_int")]
     page_size: i64,
     #[serde(default)]
@@ -331,6 +335,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             PrefillRankInfo {
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
+                pd_incarnation: body.pd_incarnation.clone(),
             },
         );
         topo.registered_count += 1;
@@ -701,6 +706,20 @@ mod tests {
             None,
         );
         assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn rebuilt_rank_advertises_its_new_incarnation_at_the_same_port() {
+        let (_rt, addr) = start_on_free_port();
+        let path = "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
+        for incarnation in ["first", "second"] {
+            let registration = put_route(serde_json::json!({"pd_incarnation": incarnation}));
+            assert_eq!(request(addr, "PUT", "/route", Some(&registration)).0, 200);
+            let (status, body) = request(addr, "GET", path, None);
+            assert_eq!(status, 200);
+            let rank: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(rank["pd_incarnation"], incarnation);
+        }
     }
 
     #[test]

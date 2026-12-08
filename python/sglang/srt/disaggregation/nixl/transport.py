@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -85,6 +86,9 @@ class NixlRemoteBuffers(RemoteBuffers):
         self.metadata = metadata
         self.bases = bases
         self.devices = devices
+        # Keep even a handle lost by a multi-post helper that raised partway.
+        # Only a confirmed DONE releases its source and remote registrations.
+        self.pending_writes: Optional[set[NixlHandle]] = None
 
 
 class NixlHandle(Handle):
@@ -94,7 +98,10 @@ class NixlHandle(Handle):
         xfer: Any = None,
         result: Optional[Result] = None,
         error: Optional[BaseException] = None,
+        remote: Optional[NixlRemoteBuffers] = None,
     ):
+        self.remote = remote
+        self.posting_thread = threading.get_ident() if remote is not None else None
         self.xfer = xfer
         # Set once final; a handle that never posted starts final.
         self.result = result
@@ -324,6 +331,16 @@ class NixlTransport(Transport):
     def unload(self, remote: NixlRemoteBuffers) -> None:
         self._agent.remove_remote_agent(remote.agent_name)
 
+    def forget_peer(self, remote: NixlRemoteBuffers) -> None:
+        """Drop a peer whose registration a newer one superseded: its prepared
+        dlists and the loaded agent. The caller proves nothing can write to it."""
+        if remote.pending_writes:
+            raise RuntimeError("NIXL transfers have not settled; keeping peer")
+        self._layouts.pop(remote.agent_name, None)
+        if self.is_loaded(remote):
+            self.unload(remote)
+        del self._remotes[remote.agent_name]
+
     def write(
         self,
         remote: NixlRemoteBuffers,
@@ -375,7 +392,7 @@ class NixlTransport(Transport):
         if not xfer:
             reason = "NIXL could not create the transfer"
             return NixlHandle(result=Result(Status.FAILED, reason=reason))
-        return self._post(xfer)
+        return self._post(xfer, remote)
 
     def _locate(
         self, remote: Optional[NixlRemoteBuffers], key: BufferKey
@@ -485,9 +502,14 @@ class NixlTransport(Transport):
         if not xfer:
             reason = "NIXL could not create the transfer"
             return [NixlHandle(result=Result(Status.FAILED, reason=reason))]
-        return [self._post(xfer)]
+        return [self._post(xfer, remote)]
 
-    def _post(self, xfer: Any) -> NixlHandle:
+    def _post(self, xfer: Any, remote: NixlRemoteBuffers) -> NixlHandle:
+        if remote.pending_writes is None:
+            handle = NixlHandle(xfer=xfer)
+        else:
+            handle = NixlHandle(xfer=xfer, remote=remote)
+            remote.pending_writes.add(handle)
         # The NIXL Python API raises on a failed post rather than returning "ERR".
         try:
             state = self._agent.transfer(xfer)
@@ -495,11 +517,23 @@ class NixlTransport(Transport):
             reason, error = f"NIXL rejected the post: {e}", e
         else:
             if state != "ERR":
-                return NixlHandle(xfer=xfer)
+                return handle
             reason, error = "NIXL rejected the post", None
-        return NixlHandle(
-            xfer=xfer, result=Result(Status.FAILED, reason=reason), error=error
-        )
+        handle.result = Result(Status.FAILED, reason=reason)
+        handle.error = error
+        return handle
+
+    def pending_for_worker(self, peers: Iterable[str]) -> List[NixlHandle]:
+        # A multi-segment helper may raise before returning its earlier handles
+        # to the worker. Recover those handles at the failure barrier.
+        worker = threading.get_ident()
+        return [
+            handle
+            for name in peers
+            if (peer := self._remotes.get(name)) is not None and peer.pending_writes
+            for handle in peer.pending_writes.copy()
+            if handle.posting_thread == worker
+        ]
 
     def status(self, handle: NixlHandle) -> Result:
         if handle.result is not None:
@@ -513,6 +547,8 @@ class NixlTransport(Transport):
         else:
             if state == "DONE":
                 result = _DONE
+                if handle.remote is not None:
+                    handle.remote.pending_writes.discard(handle)
             elif state == "ERR":
                 result = Result(Status.FAILED, reason="NIXL reported ERR")
             else:
@@ -521,6 +557,8 @@ class NixlTransport(Transport):
         return result
 
     def close(self) -> None:
+        if any(peer.pending_writes for peer in self._remotes.values()):
+            raise RuntimeError("NIXL transfers have not settled; keeping resources")
         self._layouts.clear()
         for remote in list(self._remotes.values()):
             if self.is_loaded(remote):

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
 import logging
 import os
 import struct
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+import uuid
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import msgspec
 import numpy as np
@@ -112,6 +115,19 @@ logger = logging.getLogger(__name__)
 _PEER_RELOAD_MIN_INTERVAL_S = 1.0
 
 GUARD = "NixlMsgGuard".encode("ascii")
+# Optional registration trailer naming the decode's process and role
+# generation. Prefixed so a prefill can tell it from the unified-memory layout
+# frame that precedes it on the wire.
+PEER_IDENTITY_PREFIX = b"PD_ID:"
+_ROLE_GENERATIONS = itertools.count(1)
+
+
+@lru_cache(maxsize=1)
+def _worker_process_id(pid: int) -> str:
+    # The PID cache key gives a forked scheduler a new id on its first manager.
+    return uuid.uuid4().hex
+
+
 KV_MEM_KINDS = {"VRAM", "DRAM"}
 # Whole, fixed-stride slots on the generic path; DSA_TAIL encodes ring segments.
 _PREPARED_STATE_TYPES = frozenset(
@@ -513,9 +529,14 @@ class KVArgsRegisterInfo:
     dst_aux_item_lens: Optional[List[int]] = None
     dst_unified_layout: Optional[dict] = None
     unified_layout_error: Optional[str] = None
+    # Frame 27: the decode process and the role generation that registered.
+    # Absent on a decode that predates runtime role switching.
+    pd_process_id: Optional[str] = None
+    pd_role_generation: Optional[int] = None
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
+        pd_process_id, pd_role_generation = _parse_peer_identity(msg)
         dst_kv_ptrs = list(struct.unpack(f"{len(msg[5]) // 8}Q", msg[5]))
         dst_kv_mem_kinds = (
             _unpack_kv_mem_kinds(msg[18], len(dst_kv_ptrs))
@@ -602,7 +623,29 @@ class KVArgsRegisterInfo:
                 if len(msg) > 24 and len(msg[24]) > 0
                 else []
             ),
+            pd_process_id=pd_process_id,
+            pd_role_generation=pd_role_generation,
         )
+
+
+def _parse_peer_identity(msg: List[bytes]) -> Tuple[Optional[str], Optional[int]]:
+    """The decode process id and role generation from the optional trailer.
+
+    A malformed or absent trailer reads as a legacy decode: nothing is rejected
+    on it, so the prefill keeps its historical per-agent registration.
+    """
+    if len(msg) <= 27:
+        return None, None
+    frame = msg[27]
+    if not frame.startswith(PEER_IDENTITY_PREFIX):
+        return None, None
+    process_id, _, generation = frame[len(PEER_IDENTITY_PREFIX) :].partition(b":")
+    if not process_id or not generation:
+        return None, None
+    try:
+        return process_id.decode("ascii"), int(generation)
+    except (UnicodeDecodeError, ValueError):
+        return None, None
 
 
 def expand_page_indices_for_slice(
@@ -668,6 +711,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     supports_role_switch = True
     enable_unified_memory: bool = False
+    # Set in __init__; class defaults keep partial managers (tests constructing
+    # one with __new__) on the "nothing unsound" path.
+    _unproven_writes: bool = False
+    pd_process_id: Optional[str] = None
+    pd_role_generation: Optional[int] = None
+    _peer_generations = None
+    _stale_peers = None
 
     def __init__(
         self,
@@ -676,6 +726,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
     ):
+        if server_args.enable_pd_role_switch:
+            self.pd_process_id = _worker_process_id(os.getpid())
+            self.pd_role_generation = next(_ROLE_GENERATIONS)
+            self.pd_incarnation = f"{self.pd_process_id}:{self.pd_role_generation}"
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self._stopped = False
         self._worker_threads: List[threading.Thread] = []
@@ -702,6 +756,19 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
         # Prefill only: decode peers by agent name.
         self._peers: Dict[str, PeerBuffers] = {}
+        # Prefill only: order registrations from one decode process so a rebuilt
+        # role supersedes its old agent instead of accumulating a peer per
+        # D-P-D cycle. Identity is (process id, rank), generation increases with
+        # every rebuilt role manager.
+        self._peer_registry_lock = threading.Lock()
+        self._peer_generations: Dict[Tuple[str, int], Tuple[int, str]] = {}
+        # Agents superseded by a newer generation, retired once quiescent.
+        self._stale_peers: Set[str] = set()
+        # Per-agent count of transfer chunks holding a peer's dlists.
+        self._peer_writes: Dict[str, int] = {}
+        # Sticky: some post or poll left writes NIXL cannot prove are over, so
+        # this manager must never release its agent. Never cleared.
+        self._unproven_writes = False
 
         self.register_buffer_to_engine()
 
@@ -804,6 +871,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
 
+    def _start_heartbeat_checker_thread(self) -> threading.Thread:
+        worker = super()._start_heartbeat_checker_thread()
+        self._worker_threads.append(worker)
+        return worker
+
     def _start_transfer_workers(self) -> None:
         for i, queue in enumerate(self.transfer_queues):
             staging_buffer = (
@@ -829,6 +901,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
     def teardown(self) -> None:
         self._stop_worker_threads()
+        # Check after joining: a worker can discover an unproven write while
+        # stopping. Keep its registrations even after the worker exits.
+        self._require_proven_transfers()
         # A count left after every worker exited is a transfer that never settled;
         # it may still be using the registered memory.
         if any(count > 0 for count in self._staging_outstanding.values()):
@@ -850,6 +925,23 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             "NixlKVManager torn down (was role=%s)", self.disaggregation_mode.value
         )
 
+    def _mark_unproven_writes(self) -> None:
+        # Local teardown is unsafe even for links without per-handle tracking.
+        # Superseded decode peers are checked against their own writes.
+        if not self._unproven_writes:
+            logger.error(
+                "NIXL cannot prove a transfer is over; this role will not "
+                "release its resources until the instance is restarted."
+            )
+        self._unproven_writes = True
+
+    def _require_proven_transfers(self) -> None:
+        if self._unproven_writes:
+            raise RuntimeError(
+                "NIXL cannot prove a rejected or failed transfer is over; "
+                "keeping resources"
+            )
+
     def _stop_worker_threads(self) -> None:
         self._stopped = True
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -857,8 +949,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             for queue in self.transfer_queues:
                 queue.put(None)
         else:
-            # Not joined: it touches neither the transport nor these sockets;
-            # a health probe in flight can outlast the join budget.
             self._heartbeat_shutdown.set()
         # A ZMQ socket must not be closed under a thread that is still polling it.
         deadline = time.monotonic() + NIXL_TEARDOWN_JOIN_TIMEOUT_S
@@ -1276,29 +1366,34 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         """Poll until every handle settled. Returns ``(settled, any_failed)``.
 
         The wait is unbounded while every handle is still healthy, and bounded
-        to NIXL_ERR_SETTLE_TIMEOUT_S for a batch that raised before the barrier
-        ran (``failure_seen``). A FAILED handle counts as running, since it does
-        not prove the write into the decode's pages is over.
+        to NIXL_ERR_SETTLE_TIMEOUT_S after a failed post or status. A FAILED
+        handle prevents release, but its siblings can still reach DONE.
         """
-        deadline = time.time() + NIXL_ERR_SETTLE_TIMEOUT_S if failure_seen else None
+        deadline = (
+            time.monotonic() + NIXL_ERR_SETTLE_TIMEOUT_S if failure_seen else None
+        )
+        failed_handle = False
         while True:
-            all_settled = True
+            pending = False
             for handle in handles:
                 result = self.transport.status(handle)
                 if result.status is Status.FAILED:
-                    logger.warning(f"NIXL transfer failed: {result.reason}")
-                    return False, True
-                if result.status is Status.PENDING:
-                    all_settled = False
-            if all_settled:
-                return True, failure_seen
+                    if not failed_handle:
+                        logger.warning(f"NIXL transfer failed: {result.reason}")
+                        failed_handle = True
+                        if deadline is None:
+                            deadline = time.monotonic() + NIXL_ERR_SETTLE_TIMEOUT_S
+                elif result.status is Status.PENDING:
+                    pending = True
+            if not pending:
+                return not failed_handle, failed_handle or failure_seen
             if deadline is None:
                 time.sleep(0)
                 continue
             # This room is already lost, so trade its notification for the
             # worker's other rooms: back off, and give up waiting for the
             # siblings once the deadline passes.
-            if time.time() >= deadline:
+            if time.monotonic() >= deadline:
                 return False, True
             time.sleep(NIXL_ERR_SETTLE_POLL_S)
 
@@ -1780,6 +1875,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             handles: List[Any] = []
             settle_timed_out = False
             room_transfer_infos = None
+            claimed_peers: Tuple[str, ...] = ()
             try:
                 if room not in self.request_status:
                     logger.debug(
@@ -1835,7 +1931,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
-                room_transfer_infos = self.transfer_infos.get(room)
+                room_transfer_infos, claimed_peers = self._claim_peer_writes(room)
                 if room_transfer_infos is None:
                     logger.debug(
                         "Skipping chunk for room %s because its transfer metadata "
@@ -2152,8 +2248,24 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # leaves the handles posted so far running, so settle here too
                 # rather than only after the barrier.
                 notify = False
+                if (
+                    self.pd_incarnation or self._peer_generations
+                ) and room_transfer_infos:
+                    known = set(handles)
+                    for handle in self.transport.pending_for_worker(
+                        room_transfer_infos
+                    ):
+                        if handle not in known and (
+                            not isinstance(e, _NixlPostError) or handle.result is None
+                        ):
+                            handles.append(handle)
                 if not settle_timed_out:
                     notify, _ = self._await_handles(handles, failure_seen=True)
+                if isinstance(e, _NixlPostError):
+                    # The rejected request is not in `handles`, but NIXL may
+                    # already have put its writes on the wire. Nothing can prove
+                    # they are over, in any deferred-ACK mode.
+                    self._mark_unproven_writes()
                 if notify:
                     if (
                         isinstance(e, _NixlPostError)
@@ -2175,6 +2287,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     # A handle can still write into the decode's KV pages, so
                     # leave the room to the decode's waiting timeout rather
                     # than telling it those pages are free.
+                    self._mark_unproven_writes()
                     self.record_failure(room, str(e))
                     self.update_status(room, KVPoll.Failed)
                     # This chunk stays counted in _staging_outstanding, so no
@@ -2184,6 +2297,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 # Settle first; NIXL 1.3.0 undoes a reload when an old handle fails.
                 # room_transfer_infos survives the sender's clear() of this room.
                 self._reload_invalidated_peers(room_transfer_infos or {})
+            finally:
+                self._release_peer_writes(claimed_peers)
+                self._reap_stale_peers()
 
     def init_engine(self):
         backend = envs.SGLANG_DISAGGREGATION_NIXL_BACKEND.get()
@@ -2298,8 +2414,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def _add_remote_peer(self, decode_kv_args: KVArgsRegisterInfo):
         agent_name = decode_kv_args.agent_name
         if agent_name in self.decode_kv_args_table:
-            logger.info(f"Peer {agent_name} was already registered, ignoring.")
             return
+        generation = decode_kv_args.pd_role_generation
+        previous = None
+        if generation is not None:
+            owner = (decode_kv_args.pd_process_id, decode_kv_args.decode_tp_rank)
+            # The bootstrap thread is the only writer to the generation table.
+            previous = self._peer_generations.get(owner)
+            if previous is not None and generation <= previous[0]:
+                return
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size, decode_kv_args.dst_dcp_rank
         )
@@ -2319,14 +2442,108 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 agent_name,
                 decode_kv_args.unified_layout_error,
             )
+        else:
+            self._peers[agent_name] = self._import_peer(decode_kv_args)
+            if self.pd_incarnation is not None or generation is not None:
+                self._peers[agent_name].remote.pending_writes = set()
+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                self.check_peer_aux_buffer_count(
+                    agent_name, len(decode_kv_args.dst_aux_ptrs)
+                )
+                self._prepare_payload_xfer(decode_kv_args)
+                self._prepare_state_xfer(decode_kv_args)
+        if generation is not None:
+            with self._peer_registry_lock:
+                self._peer_generations[owner] = (generation, agent_name)
+                if previous is not None:
+                    self._stale_peers.add(previous[1])
+            self._reap_stale_peers()
+
+    def _reap_stale_peers(self) -> None:
+        if not self._stale_peers:
             return
-        self._peers[agent_name] = self._import_peer(decode_kv_args)
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.check_peer_aux_buffer_count(
-                agent_name, len(decode_kv_args.dst_aux_ptrs)
+        with self._peer_registry_lock:
+            self._reap_stale_peers_locked()
+
+    def _reap_stale_peers_locked(self) -> None:
+        """Retire superseded peers that are provably quiescent. Caller holds
+        ``_peer_registry_lock``; the transport call is made under it so no
+        chunk can claim a peer between the check and the release."""
+        ready = [agent for agent in self._stale_peers if self._peer_is_quiescent(agent)]
+        for agent in ready:
+            try:
+                self._forget_peer(agent)
+            except Exception:
+                # The transport still holds an unsettled write for this peer;
+                # keep it stale and retry at the next quiescent check.
+                logger.exception(
+                    "Could not retire superseded NIXL peer %s; keeping it", agent
+                )
+                continue
+            self._stale_peers.discard(agent)
+
+    def _peer_is_quiescent(self, agent_name: str) -> bool:
+        if self._peer_writes.get(agent_name, 0) > 0:
+            return False
+        # A room holding this peer's transfer info may still queue a chunk that
+        # names it, so keep the dlists until every such room concludes.
+        if any(agent_name in infos for infos in list(self.transfer_infos.values())):
+            return False
+        # A write may finish after the worker's bounded failure wait. Only a
+        # transport-confirmed DONE releases a handle from the peer's set.
+        peer = self._peers.get(agent_name)
+        if peer is not None and peer.remote.pending_writes:
+            return all(
+                self.transport.status(handle).status is Status.DONE
+                for handle in peer.remote.pending_writes.copy()
             )
-            self._prepare_payload_xfer(decode_kv_args)
-            self._prepare_state_xfer(decode_kv_args)
+        return True
+
+    def _forget_peer(self, agent_name: str) -> None:
+        # Transport first: it is the only step that can refuse, and a refusal
+        # must leave this manager's tables pointing at the still-live peer.
+        peer = self._peers.get(agent_name)
+        if peer is not None:
+            self.transport.forget_peer(peer.remote)
+            self.transport.discard_prepared(
+                remote=None, layout=_state_src_layout(agent_name)
+            )
+        self._peers.pop(agent_name, None)
+        self.decode_kv_args_table.pop(agent_name, None)
+        self._peer_reload_times.pop(agent_name, None)
+        self._prepared_state_plans.pop(agent_name, None)
+        self._state_layout_rejections.pop(agent_name, None)
+        self._slice_dst.pop(agent_name, None)
+        logger.info(f"Retired superseded NIXL decode peer {agent_name}")
+
+    def _claim_peer_writes(self, room: int):
+        """The room's transfer infos and the peers this chunk may write.
+
+        Claimed under the registry lock so a quiescent check cannot free a
+        peer's dlists between it being selected and this chunk posting to it.
+        """
+        if not self._peer_generations:
+            return self.transfer_infos.get(room), ()
+        with self._peer_registry_lock:
+            infos = self.transfer_infos.get(room)
+            if infos is None:
+                return None, ()
+            infos = infos.copy()
+            agents = tuple(infos)
+            for agent in agents:
+                self._peer_writes[agent] = self._peer_writes.get(agent, 0) + 1
+        return infos, agents
+
+    def _release_peer_writes(self, agents: Tuple[str, ...]) -> None:
+        if not agents:
+            return
+        with self._peer_registry_lock:
+            for agent in agents:
+                count = self._peer_writes.get(agent, 0) - 1
+                if count > 0:
+                    self._peer_writes[agent] = count
+                else:
+                    self._peer_writes.pop(agent, None)
 
     def _reload_invalidated_peers(self, room_transfer_infos: Dict[str, Any]) -> None:
         # NIXL drops a peer's metadata after a remote-disconnect error and never
@@ -3906,6 +4123,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     logger.debug(f"Register KVArgs from {agent_name} successfully")
                     continue
                 room = int(room)
+                if self._peer_generations and (
+                    agent_name not in self.decode_kv_args_table
+                    or agent_name in self._stale_peers
+                ):
+                    continue
                 if room not in self.transfer_infos:
                     self.transfer_infos[room] = {}
                 self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
@@ -4011,6 +4233,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         ]
         if self.enable_unified_memory:
             message.append(json.dumps(self._unified_wire_layout()).encode("ascii"))
+        if self.pd_process_id is not None:
+            if not self.enable_unified_memory:
+                message.append(b"")  # Reserve frame 26 for the unified layout.
+            message.append(
+                PEER_IDENTITY_PREFIX
+                + f"{self.pd_process_id}:{self.pd_role_generation}".encode("ascii")
+            )
         return message
 
     def build_receiver_metadata_message(
@@ -4048,6 +4277,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
 
 class NixlKVSender(CommonKVSender):
+    def clear(self) -> None:
+        super().clear()
+        self.kv_mgr._reap_stale_peers()
+
     @property
     def supports_host_tensor_indices(self) -> bool:
         # Enable only for the whole-entry path; other layouts may inspect or

@@ -123,6 +123,47 @@ class TestReceiverConnectionPool(CustomTestCase):
             receiver._connection_pool_entries["prefill:8998_0_0_0"],
         )
 
+    def test_first_request_after_prefill_rebuild_registers_current_rank(self):
+        pool = {}
+        registrations = []
+        for incarnation, port in (("A", 6000), ("A", 6000), ("B", 6000), ("C", 7000)):
+            receiver = _fetching_receiver(pool)
+            receiver._get_bootstrap_info_from_server = lambda *args: {
+                "rank_ip": "127.0.0.1",
+                "rank_port": port,
+                "pd_incarnation": incarnation,
+            }
+
+            def register():
+                registrations.append(receiver.bootstrap_infos[0]["pd_incarnation"])
+                return True
+
+            receiver._register_kv_args = register
+            receiver._setup_bootstrap_infos()
+            self.assertEqual(receiver.bootstrap_infos[0]["pd_incarnation"], incarnation)
+            self.assertEqual(receiver.bootstrap_infos[0]["rank_port"], port)
+        self.assertEqual(registrations, ["A", "B", "C"])
+
+    def test_fixed_prefill_uses_cached_registration(self):
+        pool = {}
+        first = _fetching_receiver(pool)
+        first._setup_bootstrap_infos()
+        second = _fetching_receiver(pool)
+        second._setup_bootstrap_infos()
+        self.assertEqual((first.fetch_count, second.fetch_count), (1, 0))
+        self.assertEqual(first.bootstrap_infos, second.bootstrap_infos)
+
+    def test_switchable_prefill_unavailable_does_not_reuse_old_rank(self):
+        pool = {"prefill:8998_0_0_0": [{"pd_incarnation": "old"}]}
+        receiver = _fetching_receiver(pool)
+        receiver.kv_mgr.record_failure = Mock()
+        receiver.kv_mgr.update_status = Mock()
+        receiver._get_bootstrap_info_from_server = lambda *args: None
+        receiver._setup_bootstrap_infos()
+        self.assertEqual(receiver.conclude_state, KVPoll.Failed)
+        self.assertIsNone(receiver.bootstrap_infos)
+        self.assertFalse(pool)
+
     @patch("sglang.srt.disaggregation.common.conn.time.time", return_value=3.0)
     def test_waiting_timeout_invalidates_cached_generation(self, _mock_time):
         stale = [{"rank_ip": "10.0.0.1", "rank_port": 1001}]

@@ -232,6 +232,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    pd_incarnation: Optional[str] = None
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -257,6 +258,9 @@ class SendRecord:
 
 
 class CommonKVManager(BaseKVManager):
+    # Rebuilt NIXL prefills publish an incarnation alongside their rank endpoint.
+    pd_incarnation: Optional[str] = None
+
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
     supported_versions: SupportedVersions = LEGACY_VERSIONS
@@ -2184,6 +2188,8 @@ class CommonKVManager(BaseKVManager):
         payload["decode_allocation_policy"] = (
             get_disagg().disaggregation_decode_allocation_policy
         )
+        if self.pd_incarnation is not None:
+            payload["pd_incarnation"] = self.pd_incarnation
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
@@ -2598,6 +2604,10 @@ class CommonKVManager(BaseKVManager):
                     addresses = list(self.prefill_info_table.keys())
 
                 for bootstrap_addr in addresses:
+                    # Teardown may have set the event while the previous probe
+                    # was in flight; do not start another one after it.
+                    if self._heartbeat_shutdown.is_set():
+                        break
                     session = None
                     try:
                         with self.session_pool_lock:
@@ -2611,6 +2621,10 @@ class CommonKVManager(BaseKVManager):
                                 "X-SGLang-Bootstrap-Heartbeat": "1",
                             },
                         )
+                        # A probe can outlast the shutdown: its result must not
+                        # evict pooled sockets the next role already owns.
+                        if self._heartbeat_shutdown.is_set():
+                            break
                         if response.status_code == 200:
                             self.heartbeat_failures[bootstrap_addr] = 0
                             self._on_heartbeat_success(bootstrap_addr)
@@ -2622,11 +2636,15 @@ class CommonKVManager(BaseKVManager):
                                 self.heartbeat_failures.get(bootstrap_addr, 0) + 1
                             )
                     except Exception:
+                        if self._heartbeat_shutdown.is_set():
+                            break
                         logger.info(f"Attempting to reconnect to {bootstrap_addr}...")
                         self.heartbeat_failures[bootstrap_addr] = (
                             self.heartbeat_failures.get(bootstrap_addr, 0) + 1
                         )
 
+                    if self._heartbeat_shutdown.is_set():
+                        break
                     if (
                         self.heartbeat_failures.get(bootstrap_addr, 0)
                         >= self.max_failures
@@ -3308,7 +3326,13 @@ class CommonKVReceiver(BaseKVReceiver):
             with self.kv_mgr.connection_lock:
                 cached_bootstrap_infos = self.kv_mgr.connection_pool.get(bootstrap_key)
 
-            if cached_bootstrap_infos is None:
+            if cached_bootstrap_infos is None or any(
+                rank.get("pd_incarnation") for rank in cached_bootstrap_infos
+            ):
+                if cached_bootstrap_infos is not None:
+                    self._connection_pool_entries[bootstrap_key] = (
+                        cached_bootstrap_infos
+                    )
                 bootstrap_infos = []
                 for target_tp_rank in self.target_tp_ranks:
                     # Enable higher PP ranks to be bootstrapped earlier to make PP PD requests bootstrap more robust
@@ -3346,23 +3370,32 @@ class CommonKVReceiver(BaseKVReceiver):
                             self.invalidate_cached_bootstrap_infos()
                             return
 
-                self.bootstrap_infos = bootstrap_infos
-                self._connection_pool_entries[bootstrap_key] = self.bootstrap_infos
-
-                # Register kv_args only once to prefill KVManager according to the info fetched
-                # from the bootstrap server. Do this before caching in connection_pool so a failed
-                # registration does not leave a stale entry that later requests would reuse.
-                if not self._register_kv_args():
+                # Register before publishing the endpoints. A concurrent receiver
+                # may have already registered the same replacement on this socket.
+                with self.kv_mgr.connection_lock:
+                    current = self.kv_mgr.connection_pool.get(bootstrap_key)
+                    if current is not None and (
+                        current is not cached_bootstrap_infos
+                        or current == bootstrap_infos
+                    ):
+                        self.bootstrap_infos = current
+                    else:
+                        if current is not None:
+                            for old, new in zip(current, bootstrap_infos):
+                                if old != new:
+                                    endpoint = NetworkAddress(
+                                        old["rank_ip"], old["rank_port"]
+                                    )
+                                    self.disconnect_endpoint(endpoint.to_tcp())
+                        self.bootstrap_infos = bootstrap_infos
+                        registered = self._register_kv_args()
+                        if registered:
+                            self.kv_mgr.connection_pool[bootstrap_key] = bootstrap_infos
+                        else:
+                            self.bootstrap_infos = None
+                if self.bootstrap_infos is None:
                     self.invalidate_cached_bootstrap_infos()
                     return
-
-                with self.kv_mgr.connection_lock:
-                    cached_bootstrap_infos = self.kv_mgr.connection_pool.setdefault(
-                        bootstrap_key, self.bootstrap_infos
-                    )
-
-                if cached_bootstrap_infos is not self.bootstrap_infos:
-                    self.bootstrap_infos = cached_bootstrap_infos
             else:
                 self.bootstrap_infos = cached_bootstrap_infos
 
@@ -3942,6 +3975,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                pd_incarnation=data.get("pd_incarnation"),
             )
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
@@ -4047,7 +4081,10 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 status=404,
             )
 
-        return web.json_response(dataclasses.asdict(bootstrap_info), status=200)
+        payload = dataclasses.asdict(bootstrap_info)
+        if bootstrap_info.pd_incarnation is None:
+            del payload["pd_incarnation"]
+        return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):
         data = await request.json()
