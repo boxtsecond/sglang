@@ -340,6 +340,9 @@ async def lifespan(fast_api_app: FastAPI):
         # Initialize multi-tokenizer support for worker processes
         server_args = await init_multi_tokenizer()
         _set_uvicorn_worker_stop_hook(_global_state.tokenizer_manager)
+        if server_args.enable_pd_role_switch:
+            # Idle HTTP workers must consume terminal switch notifications too.
+            _global_state.tokenizer_manager.auto_create_handle_loop()
         worker_id = os.getpid()
         warmup_thread_kwargs = _multi_tokenizer_warmup_kwargs(server_args, worker_id)
         thread_label = f"MultiTokenizer-{worker_id}"
@@ -788,7 +791,10 @@ async def health_generate(request: Request) -> Response:
         logger.info("Health check request received during shutdown. Returning 503.")
         return Response(status_code=503)
 
-    if _global_state.tokenizer_manager.server_status == ServerStatus.Starting:
+    if (
+        _global_state.tokenizer_manager.pd_role_switch_failed
+        or _global_state.tokenizer_manager.server_status == ServerStatus.Starting
+    ):
         return Response(status_code=503)
 
     # Let an external E2E driver establish a balanced DP batch before health traffic.
@@ -834,6 +840,11 @@ async def health_generate(request: Request) -> Response:
     tic = time.time()
     while time.time() < tic + HEALTH_CHECK_TIMEOUT:
         await asyncio.sleep(1)
+        if _global_state.tokenizer_manager.pd_role_switch_failed:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+            return Response(status_code=503)
         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
             task.cancel()
             _global_state.tokenizer_manager.rid_to_state.pop(rid, None)

@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import (
     Dict,
     List,
@@ -233,6 +233,7 @@ class PrefillRankInfo:
     rank_ip: str
     rank_port: int
     pd_incarnation: Optional[str] = None
+    persistent_rank_endpoint: bool = False
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -260,6 +261,7 @@ class SendRecord:
 class CommonKVManager(BaseKVManager):
     # Rebuilt NIXL prefills publish an incarnation alongside their rank endpoint.
     pd_incarnation: Optional[str] = None
+    persistent_rank_endpoint: bool = False
 
     # Header Ver -> inclusive (min, max) Transport Ver this transport speaks
     # under it; a transport adds Header Ver 1 (hv1) once it gains an hv1 codec.
@@ -429,9 +431,7 @@ class CommonKVManager(BaseKVManager):
         self._zmq_ctx.set(
             zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get()
         )
-        self.rank_port, self.server_socket = get_zmq_socket_on_host(
-            self._zmq_ctx, zmq.PULL, host=self.local_ip
-        )
+        self.rank_port, self.server_socket = self._bind_rank_endpoint()
         logger.debug(f"kv manager bind to {self.local_ip}:{self.rank_port}")
 
         self.request_status: Union[Dict[int, KVPoll], PPConsensusStore] = {}
@@ -481,7 +481,20 @@ class CommonKVManager(BaseKVManager):
             self.bootstrap_port = self._sync_bootstrap_port_across_nodes(
                 self.bootstrap_port
             )
-            self.register_to_bootstrap()
+            registration_error = self.register_to_bootstrap()
+            if args.require_bootstrap_registration:
+                if get_parallel().tp_size > 1:
+                    # Only the control leader replies. It must also see a
+                    # rejected topology row from any other rank in its group.
+                    errors = get_parallel().tp_group.all_gather_object(
+                        registration_error
+                    )
+                    registration_error = next(
+                        (error for error in errors if error), None
+                    )
+                if registration_error:
+                    self._zmq_ctx.destroy(linger=0)
+                    raise RuntimeError(registration_error)
             self.transfer_infos = {}
             self.req_to_decode_prefix_len: Dict[int, int] = {}
             self.decode_kv_args_table = {}
@@ -540,6 +553,9 @@ class CommonKVManager(BaseKVManager):
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
+
+    def _bind_rank_endpoint(self):
+        return get_zmq_socket_on_host(self._zmq_ctx, zmq.PULL, host=self.local_ip)
 
     def prepare_send_state_indices(
         self, state_indices: Optional[List]
@@ -2135,7 +2151,7 @@ class CommonKVManager(BaseKVManager):
             )
         return synced_port
 
-    def register_to_bootstrap(self):
+    def register_to_bootstrap(self) -> Optional[str]:
         """Register prefill server info to bootstrap server via HTTP PUT."""
         if self.dist_init_addr:
             # Multi-node case: bootstrap server's host is dist_init_addr
@@ -2190,6 +2206,8 @@ class CommonKVManager(BaseKVManager):
         )
         if self.pd_incarnation is not None:
             payload["pd_incarnation"] = self.pd_incarnation
+        if self.persistent_rank_endpoint:
+            payload["persistent_rank_endpoint"] = True
         # Only a peer with state entries states them, so a payload without any
         # is the one a peer that predates them sends.
         wire = state_wire(self.kv_args)
@@ -2201,54 +2219,60 @@ class CommonKVManager(BaseKVManager):
             # Every scheduler contributes a topology row. Only the scheduler
             # ranks that own a Rust listener populate their local registry.
             if self.kv_args.rust_http_port is None:
-                return
+                return None
             registry_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(
                 self.bootstrap_host, self.bootstrap_host
             )
             registry = NetworkAddress(registry_host, self.kv_args.rust_http_port)
             url = f"{registry.to_url()}/route"
+            error = None
             for topology_row in topology_rows:
                 registry_row = {
                     **topology_row,
                     "prefill_http_port": self.kv_args.rust_http_port,
                 }
-                self._register_topology_row(url, registry_row)
-            return
+                error = self._register_topology_row(url, registry_row) or error
+            return error
 
-        self._register_topology_row(url, payload)
+        return self._register_topology_row(url, payload)
 
-    def _register_topology_row(self, url: str, payload: Dict) -> None:
+    def _register_topology_row(self, url: str, payload: Dict) -> Optional[str]:
         max_retries, initial_delay, max_delay = 5, 1.0, 30.0
         for attempt in range(max_retries):
             try:
                 response = requests.put(url, json=payload, timeout=5)
                 if response.status_code == 200:
                     logger.debug("Prefill successfully registered to bootstrap server.")
-                    return
-                logger.warning(
-                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: "
-                    f"status {response.status_code}: {response.text}"
-                )
+                    return None
+                reason = f"status {response.status_code}: {response.text}"
             except Exception as e:
                 # Walk to root cause to skip misleading urllib3 wrapper messages
                 cause = e
                 while cause.__cause__ is not None:
                     cause = cause.__cause__
-                logger.warning(
-                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: {cause}"
-                )
+                reason = str(cause)
+            logger.warning(
+                "Prefill register attempt %d/%d failed: %s",
+                attempt + 1,
+                max_retries,
+                reason,
+            )
             if attempt == max_retries - 1:
                 break
             delay = min(initial_delay * (2**attempt), max_delay) * (
                 0.75 + 0.25 * (time.monotonic() % 1)
             )
             time.sleep(delay)
-        logger.error(
-            f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
+        error = (
+            f"Prefill failed to register {url} after {max_retries} attempts: {reason}"
         )
+        logger.error(error)
+        return error
 
-    def _connect(self, endpoint: str, is_ipv6: bool = False):
+    def _connect(self, endpoint: str, is_ipv6: bool, send_lock: threading.Lock):
         with self._socket_lock:
+            if self._socket_send_locks.get(endpoint) is not send_lock:
+                raise zmq.ZMQError(zmq.ENOTSOCK)
             sock = self._socket_cache.get(endpoint)
             if sock is not None:
                 monitor = self._monitor_cache.get(endpoint)
@@ -2289,17 +2313,38 @@ class CommonKVManager(BaseKVManager):
             self._monitor_cache[endpoint] = sock.get_monitor_socket(
                 zmq.EVENT_DISCONNECTED
             )
-            self._socket_send_locks.setdefault(endpoint, threading.Lock())
             return sock
 
     def _send_multipart_locked(
         self, endpoint: str, parts: List[bytes], is_ipv6: bool = False
     ):
-        # Cached sockets are shared across sender threads and zmq sockets are
-        # not thread-safe; serialize sends per endpoint.
-        sock = self._connect(endpoint, is_ipv6=is_ipv6)
-        with self._socket_send_locks[endpoint]:
+        with self._socket_lock:
+            send_lock = self._socket_send_locks.get(endpoint)
+            if send_lock is None:
+                send_lock = self._socket_send_locks[endpoint] = threading.Lock()
+        # Reconnecting can close the old socket, so the per-endpoint lock
+        # covers checking its monitor as well as the actual multipart send.
+        with send_lock:
+            sock = self._connect(endpoint, is_ipv6=is_ipv6, send_lock=send_lock)
             sock.send_multipart(parts)
+
+    def _retire_sender_endpoint(self, endpoint: str, cleanup: ExitStack) -> None:
+        with self._socket_lock:
+            send_lock = self._socket_send_locks.pop(endpoint, None)
+            if send_lock is None:
+                return
+            sock = self._socket_cache.pop(endpoint, None)
+            monitor = self._monitor_cache.pop(endpoint, None)
+
+        # Once the registry lock is released, wait only for a send that
+        # already has this socket. A new owner can reuse the same address.
+        @cleanup.callback
+        def close():
+            with send_lock:
+                if sock is not None:
+                    sock.close(linger=0)
+                if monitor is not None:
+                    monitor.close(linger=0)
 
     def get_mha_kv_ptrs_with_pp(
         self, src_kv_ptrs: List[int], dst_kv_ptrs: List[int]
@@ -3173,6 +3218,7 @@ class CommonKVReceiver(BaseKVReceiver):
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
     _socket_cache = {}
     _socket_locks = {}
+    _disconnect_monitors = {}
     _global_lock = threading.Lock()
 
     def __init__(
@@ -3326,8 +3372,23 @@ class CommonKVReceiver(BaseKVReceiver):
             with self.kv_mgr.connection_lock:
                 cached_bootstrap_infos = self.kv_mgr.connection_pool.get(bootstrap_key)
 
-            if cached_bootstrap_infos is None or any(
-                rank.get("pd_incarnation") for rank in cached_bootstrap_infos
+            # A persistent prefill listener survives manager rebuilds and
+            # restores the decode registration on first use. Only a lost TCP
+            # connection warrants rediscovery. Older prefills still rotate ports.
+            disconnected = {
+                (rank["rank_ip"], rank["rank_port"])
+                for rank in cached_bootstrap_infos or ()
+                if rank.get("persistent_rank_endpoint")
+                and self._rank_endpoint_disconnected(rank)
+            }
+            if (
+                cached_bootstrap_infos is None
+                or disconnected
+                or any(
+                    rank.get("pd_incarnation")
+                    and not rank.get("persistent_rank_endpoint")
+                    for rank in cached_bootstrap_infos
+                )
             ):
                 if cached_bootstrap_infos is not None:
                     self._connection_pool_entries[bootstrap_key] = (
@@ -3376,13 +3437,17 @@ class CommonKVReceiver(BaseKVReceiver):
                     current = self.kv_mgr.connection_pool.get(bootstrap_key)
                     if current is not None and (
                         current is not cached_bootstrap_infos
-                        or current == bootstrap_infos
+                        or (current == bootstrap_infos and not disconnected)
                     ):
                         self.bootstrap_infos = current
                     else:
                         if current is not None:
                             for old, new in zip(current, bootstrap_infos):
-                                if old != new:
+                                if (
+                                    old != new
+                                    or (old["rank_ip"], old["rank_port"])
+                                    in disconnected
+                                ):
                                     endpoint = NetworkAddress(
                                         old["rank_ip"], old["rank_port"]
                                     )
@@ -3411,6 +3476,15 @@ class CommonKVReceiver(BaseKVReceiver):
             for bootstrap_key, bootstrap_infos in self._connection_pool_entries.items():
                 if self.kv_mgr.connection_pool.get(bootstrap_key) is bootstrap_infos:
                     del self.kv_mgr.connection_pool[bootstrap_key]
+                    for rank in bootstrap_infos:
+                        if rank.get(
+                            "persistent_rank_endpoint"
+                        ) and self._rank_endpoint_disconnected(rank):
+                            self.disconnect_endpoint(
+                                NetworkAddress(
+                                    rank["rank_ip"], rank["rank_port"]
+                                ).to_tcp()
+                            )
             self._connection_pool_entries.clear()
 
     def _get_bootstrap_info_from_server(
@@ -3457,7 +3531,9 @@ class CommonKVReceiver(BaseKVReceiver):
             return {}
 
     @classmethod
-    def _connect(cls, endpoint: str, is_ipv6: bool = False):
+    def _connect(
+        cls, endpoint: str, is_ipv6: bool = False, monitor_disconnect: bool = False
+    ):
         with cls._global_lock:
             if endpoint not in cls._socket_cache:
                 sock = cls._ctx.socket(zmq.PUSH)
@@ -3469,6 +3545,14 @@ class CommonKVReceiver(BaseKVReceiver):
                     zmq.SNDTIMEO,
                     envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000,
                 )
+                if monitor_disconnect:
+                    # Publishing this registration requires a connected pipe.
+                    # A stale registry row can otherwise accept the send into
+                    # a queue for a dead rank that never emits DISCONNECTED.
+                    sock.setsockopt(zmq.IMMEDIATE, 1)
+                    cls._disconnect_monitors[endpoint] = sock.get_monitor_socket(
+                        events=zmq.EVENT_DISCONNECTED
+                    )
                 sock.connect(endpoint)
                 cls._socket_cache[endpoint] = sock
                 cls._socket_locks[endpoint] = threading.Lock()
@@ -3479,6 +3563,9 @@ class CommonKVReceiver(BaseKVReceiver):
         with cls._global_lock:
             sock = cls._socket_cache.pop(endpoint, None)
             lock = cls._socket_locks.pop(endpoint, None)
+            monitor = cls._disconnect_monitors.pop(endpoint, None)
+            if monitor is not None:
+                monitor.close(linger=0)
         if sock:
             if lock:
                 with lock:
@@ -3495,6 +3582,9 @@ class CommonKVReceiver(BaseKVReceiver):
             locks = cls._socket_locks.copy()
             cls._socket_cache.clear()
             cls._socket_locks.clear()
+            for monitor in cls._disconnect_monitors.values():
+                monitor.close(linger=0)
+            cls._disconnect_monitors.clear()
 
         # Close outside _global_lock: _connect drops it before the per-endpoint lock.
         for endpoint, sock in entries:
@@ -3524,12 +3614,22 @@ class CommonKVReceiver(BaseKVReceiver):
         return self.kv_mgr.encode_shared(body, version=self.wire_version)
 
     @classmethod
+    def _rank_endpoint_disconnected(cls, rank: dict) -> bool:
+        endpoint = NetworkAddress(rank["rank_ip"], rank["rank_port"]).to_tcp()
+        with cls._global_lock:
+            monitor = cls._disconnect_monitors.get(endpoint)
+            return monitor is None or bool(monitor.poll(timeout=0))
+
+    @classmethod
     def _connect_to_bootstrap_server(cls, bootstrap_info: dict):
         ip_address = bootstrap_info["rank_ip"]
         port = bootstrap_info["rank_port"]
         na = NetworkAddress(ip_address, port)
-        sock, lock = cls._connect(na.to_tcp(), is_ipv6=na.is_ipv6)
-        return sock, lock
+        return cls._connect(
+            na.to_tcp(),
+            is_ipv6=na.is_ipv6,
+            monitor_disconnect=bootstrap_info.get("persistent_rank_endpoint", False),
+        )
 
     def _register_kv_args(self) -> bool:
         if self.bootstrap_infos is None:
@@ -3544,6 +3644,11 @@ class CommonKVReceiver(BaseKVReceiver):
                 message=message,
                 operation="_register_kv_args",
             ):
+                if bootstrap_info.get("persistent_rank_endpoint"):
+                    endpoint = NetworkAddress(
+                        bootstrap_info["rank_ip"], bootstrap_info["rank_port"]
+                    )
+                    self.disconnect_endpoint(endpoint.to_tcp())
                 return False
         return True
 
@@ -3976,6 +4081,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
                 rank_ip=rank_ip,
                 rank_port=rank_port,
                 pd_incarnation=data.get("pd_incarnation"),
+                persistent_rank_endpoint=data.get("persistent_rank_endpoint", False),
             )
 
         expected = self.dp_size * self.attn_cp_size * self.attn_tp_size * self.pp_size
@@ -4084,6 +4190,8 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
         payload = dataclasses.asdict(bootstrap_info)
         if bootstrap_info.pd_incarnation is None:
             del payload["pd_incarnation"]
+        if not bootstrap_info.persistent_rank_endpoint:
+            del payload["persistent_rank_endpoint"]
         return web.json_response(payload, status=200)
 
     async def _handle_register_dp_rank(self, request: web.Request):

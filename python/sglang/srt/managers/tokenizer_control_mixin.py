@@ -6,6 +6,7 @@ import hashlib
 import logging
 import time
 import uuid
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import fastapi
@@ -14,6 +15,8 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.srt.managers.io_struct import (
+    PD_ROLE_SWITCH_FAILURE_MESSAGE,
+    AbortReq,
     AddExternalCorpusReqInput,
     AddExternalCorpusReqOutput,
     AttachHiCacheStorageReqInput,
@@ -58,6 +61,7 @@ from sglang.srt.managers.io_struct import (
     LoadLoRAAdapterReqOutput,
     LoRAUpdateOutput,
     OpenSessionReqInput,
+    PdRoleSwitchFailedOutput,
     PdRoleSwitchReqInput,
     PdRoleSwitchReqOutput,
     PluginWeightUpdateReqInput,
@@ -79,6 +83,7 @@ from sglang.srt.managers.io_struct import (
     SendWeightsToRemoteInstanceReqOutput,
     SetInternalStateReq,
     SetInternalStateReqOutput,
+    ShutdownReq,
     SlowDownReqInput,
     SlowDownReqOutput,
     UnloadLoRAAdapterReqInput,
@@ -208,6 +213,23 @@ class TokenizerControlMixin:
     FanOutCommunicator, as opposed to data-plane inference requests multiplexed by rid.
     """
 
+    # A failed rebuild is terminal for this process. Ordinary health probes can
+    # recover from transient failures, but cannot clear this flag.
+    pd_role_switch_failed = False
+
+    @staticmethod
+    def _pd_role_switch_error():
+        return fastapi.HTTPException(
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+            detail=PD_ROLE_SWITCH_FAILURE_MESSAGE,
+        )
+
+    def _check_scheduler_available(self, obj) -> None:
+        if self.pd_role_switch_failed and not isinstance(
+            obj, (PdRoleSwitchReqInput, GetInternalStateReq, ShutdownReq, AbortReq)
+        ):
+            raise self._pd_role_switch_error()
+
     def init_communicators(self: TokenizerManager):
         dispatch_pairs = []
         self._control_communicator_by_type = {}
@@ -220,17 +242,33 @@ class TokenizerControlMixin:
                 mode,
             )
             setattr(self, f"{name}_communicator", comm)
-            dispatch_pairs.append((resp_type, comm.handle_recv))
+            handle_reply = (
+                self._handle_pd_role_switch_reply
+                if resp_type is PdRoleSwitchReqOutput
+                else comm.handle_recv
+            )
+            dispatch_pairs.append((resp_type, handle_reply))
             self._control_communicator_by_type[resp_type] = comm
-        dispatch_pairs.append(
-            (ElasticControlOutput, self._handle_elastic_control_reply)
+        dispatch_pairs.extend(
+            [
+                (PdRoleSwitchFailedOutput, self._handle_pd_role_switch_failure),
+                (ElasticControlOutput, self._handle_elastic_control_reply),
+            ]
         )
         self._result_dispatcher += TypeBasedDispatcher(dispatch_pairs)
+
+    def _handle_pd_role_switch_reply(self: TokenizerManager, reply, sender=None):
+        if reply.terminal_failure:
+            self._handle_pd_role_switch_failure(reply)
+        self.pd_role_switch_communicator.handle_recv(reply, sender)
 
     def _handle_elastic_control_reply(
         self: TokenizerManager, reply: ElasticControlOutput
     ):
         payload = unwrap_from_pickle(reply.payload)
+        if isinstance(payload, PdRoleSwitchReqOutput):
+            self._handle_pd_role_switch_reply(payload, reply.sender_dp_rank)
+            return
         comm = self._control_communicator_by_type.get(type(payload))
         if comm is None:
             self._result_dispatcher(payload)
@@ -1013,6 +1051,7 @@ class TokenizerControlMixin:
             old_role=results[0].old_role if results else "",
             new_role=obj.new_role,
             safe_to_restore=safe_to_restore,
+            terminal_failure=any(r.terminal_failure for r in results),
         )
 
     async def get_internal_state(self: TokenizerManager) -> List[Dict[Any, Any]]:
@@ -1065,6 +1104,8 @@ class TokenizerControlMixin:
             List of LoadSnapshot, one per scheduler (filtered by dp_rank if specified)
         """
         self.auto_create_handle_loop()
+        if self.pd_role_switch_failed:
+            raise self._pd_role_switch_error()
         if dp_rank is not None and (
             dp_rank < 0 or dp_rank >= self.elastic_worker_count
         ):
@@ -1110,9 +1151,8 @@ class TokenizerControlMixin:
 
         future = asyncio.Future()
         self.session_futures[obj.session_id] = future
-        self._dispatch_to_scheduler(obj)
-
         try:
+            self._dispatch_to_scheduler(obj)
             return await future
         finally:
             self.session_futures.pop(obj.session_id, None)

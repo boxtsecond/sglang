@@ -42,6 +42,9 @@ pub(crate) enum CoreError {
     #[error("service unavailable")]
     Unavailable,
 
+    #[error("instance is unhealthy after a failed role switch; restart required")]
+    PdRoleSwitchFailed,
+
     /// Runtime capacity was exhausted before the request could make progress.
     #[error("{0}")]
     Overloaded(String),
@@ -104,7 +107,7 @@ impl CoreError {
     pub(crate) fn kind(&self) -> CoreErrorKind {
         match self {
             Self::InvalidArgument(_) => CoreErrorKind::InvalidArgument,
-            Self::Unavailable => CoreErrorKind::Unavailable,
+            Self::Unavailable | Self::PdRoleSwitchFailed => CoreErrorKind::Unavailable,
             Self::Overloaded(_) => CoreErrorKind::ResourceExhausted,
             Self::Cancelled(_) => CoreErrorKind::Cancelled,
             Self::DeadlineExceeded(_) => CoreErrorKind::DeadlineExceeded,

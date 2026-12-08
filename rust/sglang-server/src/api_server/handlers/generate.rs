@@ -29,7 +29,8 @@ impl CoreHandle {
         received: ReceivedAs,
     ) -> Result<CoreCall, CoreError> {
         // Python holds client generates while paused, before tokenizing.
-        self.inner.frontend.wait_unpaused().await;
+        self.until_pd_failure(self.inner.frontend.wait_unpaused())
+            .await?;
         // Counted from admission, media prefetch included: the drain waits
         // for it.
         let in_flight = self.inner.drain.track();
@@ -217,7 +218,8 @@ impl CoreHandle {
             return Ok(Vec::new());
         }
         // Python holds client generates while paused, before tokenizing.
-        self.inner.frontend.wait_unpaused().await;
+        self.until_pd_failure(self.inner.frontend.wait_unpaused())
+            .await?;
         for request in &mut requests {
             self.set_default_priority(request);
         }

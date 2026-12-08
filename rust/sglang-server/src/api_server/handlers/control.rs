@@ -35,6 +35,9 @@ const PEER_ABORT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const PEER_ABORT_MAX_IN_FLIGHT: usize = 64;
 
 impl CoreHandle {
+    /// Private notification on the authenticated listener-to-listener relay.
+    pub(crate) const PD_ROLE_FAILURE_NOTICE: &str = "PdRoleSwitchFailed";
+
     /// Ask this listener's scheduler ranks to apply `gc_threshold` and freeze
     /// their garbage collector (Python's `TokenizerManager.freeze_gc`). Not fanned
     /// out: every DP listener sends its own after its own warmup. The scheduler
@@ -208,6 +211,34 @@ impl CoreHandle {
         &self,
         switch: PdRoleSwitch,
     ) -> Result<PdRoleSwitchOutcome, CoreError> {
+        // The scheduler cannot undo a submitted switch when its HTTP client
+        // disconnects. Keep its reply until every listener knows the outcome.
+        let core = self.clone();
+        tokio::spawn(async move { core.run_pd_role_switch(switch).await })
+            .await
+            .map_err(|error| CoreError::Internal(format!("role switch task: {error}")))?
+    }
+
+    async fn run_pd_role_switch(
+        &self,
+        switch: PdRoleSwitch,
+    ) -> Result<PdRoleSwitchOutcome, CoreError> {
+        if self.pd_role_failed() {
+            return Ok(PdRoleSwitchOutcome {
+                message: CoreError::PdRoleSwitchFailed.to_string(),
+                old_role: self
+                    .inner
+                    .frontend
+                    .cached()
+                    .await
+                    .disaggregation_mode
+                    .as_str()
+                    .to_owned(),
+                new_role: switch.new_role,
+                terminal_failure: true,
+                ..Default::default()
+            });
+        }
         if !self.inner.metadata.deployment_info.enable_pd_role_switch {
             return Ok(PdRoleSwitchOutcome {
                 success: false,
@@ -220,6 +251,7 @@ impl CoreHandle {
                     .to_owned(),
                 new_role: switch.new_role,
                 safe_to_restore: true,
+                terminal_failure: false,
             });
         }
         let dp_size = self.inner.metadata.deployment_info.dp_size.max(1);
@@ -265,6 +297,7 @@ impl CoreHandle {
             old_role,
             new_role: switch.new_role,
             safe_to_restore,
+            terminal_failure: self.pd_role_failed(),
         })
     }
 
@@ -272,14 +305,53 @@ impl CoreHandle {
         &self,
         switch: &PdRoleSwitch,
     ) -> Result<Vec<PdRoleSwitchOutcome>, CoreError> {
-        self.control(&|| {
-            ControlRequest::PdRoleSwitchReqInput(PdRoleSwitchReqInput::new(
-                Rid::new().to_string(),
-                switch.clone(),
-            ))
-        })
-        .await
-        .decode::<PdRoleSwitchOutcome>("pd-role-switch")
+        let replies = self
+            .control(&|| {
+                ControlRequest::PdRoleSwitchReqInput(PdRoleSwitchReqInput::new(
+                    Rid::new().to_string(),
+                    switch.clone(),
+                ))
+            })
+            .await;
+        // Record each rank even if another returned a transport/decode error.
+        let results = replies.decode_with("pd-role-switch", |result: PdRoleSwitchOutcome| {
+            if result.terminal_failure {
+                let _ = self.inner.pd_role_failure.set(());
+            }
+            Ok::<_, String>(result)
+        });
+        if self.pd_role_failed() {
+            self.notify_role_failure_peers().await;
+        }
+        results
+    }
+
+    async fn notify_role_failure_peers(&self) {
+        // A rank that rebuilt successfully must also stop serving if another
+        // failed. Only the origin broadcasts, and receivers never forward.
+        let notify = || {
+            let rid = Rid::new().to_string();
+            let header = rmp_serde::to_vec(&(Self::PD_ROLE_FAILURE_NOTICE, &rid))
+                .expect("string relay header")
+                .into();
+            ControlRequest::Forwarded(ForwardedControlReq {
+                tag: Self::PD_ROLE_FAILURE_NOTICE.into(),
+                rid,
+                header,
+            })
+        };
+        futures::future::join_all(self.inner.peer_endpoints.iter().map(|peer| async {
+            match tokio::time::timeout(PEER_ABORT_TIMEOUT, peer.control(&notify)).await {
+                Ok(replies) => {
+                    for rank in replies {
+                        if let Err(error) = rank.outcome {
+                            tracing::warn!(rank = rank.rank, %error, "failed to relay terminal role switch");
+                        }
+                    }
+                }
+                Err(_) => tracing::warn!(ranks = ?peer.ranks(), "terminal role-switch notification timed out"),
+            }
+        })).await;
     }
 
     /// Relabel the served weights on every DP rank. `abort_all_requests`
@@ -551,13 +623,23 @@ impl CoreHandle {
 
     /// Deliver one control request to every DP rank of the deployment.
     pub(super) async fn control(&self, build: &RequestBuilder<'_>) -> fanout::Replies {
-        fanout::fan_out(
+        let request = build();
+        let operator_query = matches!(
+            request,
+            ControlRequest::PdRoleSwitchReqInput(_) | ControlRequest::GetInternalStateReq(_)
+        );
+        let replies = fanout::fan_out(
             self.inner.dp_rank,
-            self.submit_control_req(build()),
+            self.submit_control_req(request),
             &self.inner.peer_endpoints,
             build,
-        )
-        .await
+        );
+        if operator_query {
+            return replies.await;
+        }
+        self.until_pd_failure(replies)
+            .await
+            .unwrap_or_else(|error| fanout::Replies::failed(self.inner.dp_rank, error))
     }
 
     /// Serve a peer's control request on the local scheduler only; never fan
@@ -576,6 +658,40 @@ impl CoreHandle {
     ) -> Result<bytes::Bytes, CoreError> {
         let forwarded = ForwardedControlReq::parse(header)
             .map_err(|error| CoreError::InvalidArgument(error.to_string()))?;
+        match forwarded.tag.as_str() {
+            Self::PD_ROLE_FAILURE_NOTICE => {
+                let _ = self.inner.pd_role_failure.set(());
+                return Ok(bytes::Bytes::new());
+            }
+            "PdRoleSwitchReqInput" => {
+                let core = self.clone();
+                return tokio::spawn(async move {
+                    let reply = core
+                        .submit_control_req(ControlRequest::Forwarded(forwarded))
+                        .await?;
+                    core.inner.frontend.invalidate();
+                    Ok(reply)
+                })
+                .await
+                .map_err(|error| {
+                    CoreError::Internal(format!("forwarded role switch task: {error}"))
+                })?;
+            }
+            "GetInternalStateReq" => {
+                return self
+                    .submit_control_req(ControlRequest::Forwarded(forwarded))
+                    .await;
+            }
+            _ => {}
+        }
+        self.until_pd_failure(self.forward_ordinary_control(forwarded))
+            .await?
+    }
+
+    async fn forward_ordinary_control(
+        &self,
+        forwarded: ForwardedControlReq,
+    ) -> Result<bytes::Bytes, CoreError> {
         if let Some(abort) = AbortReq::decode(&forwarded.header)
             .map_err(|error| CoreError::InvalidArgument(error.to_string()))?
         {
@@ -678,9 +794,24 @@ impl CoreHandle {
         &self,
         request: ControlRequest,
     ) -> Result<bytes::Bytes, CoreError> {
+        let role_switch = matches!(&request, ControlRequest::PdRoleSwitchReqInput(_))
+            || matches!(&request, ControlRequest::Forwarded(peer) if peer.tag == "PdRoleSwitchReqInput");
         let mut call = self.submit(RequestKind::Control(Box::new(request))).await?;
         match call.recv().await {
-            Some(ResponseItem::Control(bytes)) => Ok(bytes),
+            Some(ResponseItem::Control(bytes)) => {
+                if role_switch {
+                    let result: PdRoleSwitchOutcome =
+                        rmp_serde::from_slice(&bytes).map_err(|error| {
+                            CoreError::InvalidResponse(format!(
+                                "invalid pd-role-switch response: {error}"
+                            ))
+                        })?;
+                    if result.terminal_failure {
+                        let _ = self.inner.pd_role_failure.set(());
+                    }
+                }
+                Ok(bytes)
+            }
             Some(ResponseItem::Error(error)) => Err(translate_runtime_error(error)),
             Some(_) => Err(CoreError::InvalidResponse(
                 "unexpected generation output for control request".into(),
@@ -727,6 +858,8 @@ pub(crate) struct PdRoleSwitchOutcome {
     pub(crate) new_role: String,
     #[serde(default)]
     pub(crate) safe_to_restore: bool,
+    #[serde(default)]
+    pub(crate) terminal_failure: bool,
 }
 
 /// A scheduler output with no fields of its own (`BaseReq` only).
@@ -1541,6 +1674,7 @@ mod tests {
                 old_role: "prefill".into(),
                 new_role: "decode".into(),
                 safe_to_restore: true,
+                terminal_failure: false,
             }
         );
         assert!(
@@ -1560,6 +1694,115 @@ mod tests {
             .unwrap();
         assert!(!outcome.success && outcome.safe_to_restore);
         assert_eq!(outcome.old_role, "null");
+    }
+
+    #[tokio::test]
+    async fn terminal_role_failure_wakes_pending_controls_on_local_and_relay_listeners() {
+        for relay in [false, true] {
+            let (intake_tx, intake_rx) = flume::unbounded();
+            let (abort_tx, _abort_rx) = flume::unbounded();
+            let mut handle = configured_handle(
+                intake_tx,
+                abort_tx,
+                8,
+                Default::default(),
+                true,
+                true,
+                Vec::new(),
+            );
+            std::sync::Arc::get_mut(&mut handle.inner)
+                .unwrap()
+                .metadata
+                .deployment_info
+                .enable_pd_role_switch = true;
+            let switch = PdRoleSwitch {
+                new_role: "prefill".into(),
+                decode_cuda_graph_bs: None,
+                decode_cuda_graph_memory_gb: None,
+                prepare_only: false,
+            };
+            let switch_once = || async {
+                if relay {
+                    let request = PdRoleSwitchReqInput::new(Rid::new().to_string(), switch.clone());
+                    handle
+                        .forward_control_req(
+                            ControlRequest::PdRoleSwitchReqInput(request)
+                                .encode()
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                } else {
+                    assert!(!handle.pd_role_switch(switch.clone()).await.unwrap().success);
+                }
+            };
+            let reply = |terminal| {
+                Bytes::from(rmp_serde::to_vec_named(&serde_json::json!({
+                "success": false, "message": "switch failed", "old_role": "decode",
+                "new_role": "prefill", "safe_to_restore": false, "terminal_failure": terminal,
+            })).unwrap())
+            };
+            // A refusal such as an overlapping switch does not mark the instance unhealthy.
+            tokio::join!(
+                switch_once(),
+                answer_local_control(&intake_rx, reply(false))
+            );
+            assert!(handle.is_ready());
+
+            let flush = tokio::spawn({
+                let handle = handle.clone();
+                async move { handle.flush_cache(0.0).await }
+            });
+            let _unanswered = accept_intake(intake_rx.recv_async().await.unwrap());
+            let deep_health = tokio::spawn({
+                let handle = handle.clone();
+                async move { handle.probe_health(Duration::from_secs(10)).await }
+            });
+            let _probe = accept_intake(intake_rx.recv_async().await.unwrap());
+            // The origin or the forwarding HTTP client can disappear after the
+            // scheduler accepted the switch. Its terminal reply still takes effect.
+            let mut caller = Box::pin(switch_once());
+            let switch_req = tokio::select! {
+                _ = &mut caller => panic!("switch finished before scheduler response"),
+                event = intake_rx.recv_async() => accept_intake(event.unwrap()),
+            };
+            drop(caller);
+            switch_req
+                .sink
+                .try_send(ResponseItem::Control(reply(true)))
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while handle.is_ready() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("lost the failed scheduler reply after disconnect");
+            assert!(!handle.is_ready());
+            assert!(!handle.is_serving());
+            let deadline = Duration::from_secs(1);
+            assert!(
+                tokio::time::timeout(deadline, flush)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(
+                tokio::time::timeout(deadline, handle.flush_cache(0.0))
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            assert_ne!(
+                tokio::time::timeout(deadline, deep_health)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                crate::api_server::core::HealthStatus::Healthy
+            );
+        }
     }
 
     #[tokio::test]

@@ -2696,8 +2696,16 @@ class Scheduler(
             [] if linker is not None and linker.supports_ingress_batching else None
         )
         try:
-            for recv_req in recv_reqs:
+            requests = iter(recv_reqs)
+            for recv_req in requests:
                 self._process_input_request(recv_req)
+                if (
+                    isinstance(recv_req, PdRoleSwitchReqInput)
+                    and self._pd_role_switch_unhealthy
+                ):
+                    # The reply has been sent. Reject the rest of this batch
+                    # before either role can dispatch work on a torn-down queue.
+                    raise role_switch.PdRoleSwitchRestart(requests)
             self._flush_linker_ingress_batch()
         finally:
             self._linker_ingress_pending = None

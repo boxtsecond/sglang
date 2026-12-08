@@ -26,6 +26,7 @@ pub(crate) struct ModelFacts {
     pub(crate) weight_version: Option<String>,
     #[serde(default)]
     pub(crate) disaggregation_mode: DisaggregationMode,
+    pub(crate) disaggregation_bootstrap_port: Option<u16>,
 }
 
 impl ModelFacts {
@@ -36,6 +37,7 @@ impl ModelFacts {
             load_format: metadata.load_format.clone(),
             weight_version: metadata.weight_version.as_deref().map(str::to_owned),
             disaggregation_mode: metadata.disaggregation_mode,
+            disaggregation_bootstrap_port: metadata.deployment_info.disaggregation_bootstrap_port,
         }
     }
 }
@@ -178,8 +180,7 @@ impl RelayedEffect {
         match tag {
             "PauseGenerationReqInput" => Self::SetPaused(true),
             "ContinueGenerationReqInput" => Self::SetPaused(false),
-            "PdRoleSwitchReqInput"
-            | "UpdateWeightVersionReqInput"
+            "UpdateWeightVersionReqInput"
             | "LoadLoRAAdapterReqInput"
             | "LoadLoRAAdapterFromTensorsReqInput" => Self::Invalidate,
             "UpdateWeightFromDiskReqInput"

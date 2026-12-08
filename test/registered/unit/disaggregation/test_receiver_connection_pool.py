@@ -124,6 +124,7 @@ class TestReceiverConnectionPool(CustomTestCase):
         )
 
     def test_first_request_after_prefill_rebuild_registers_current_rank(self):
+        # Older switchable prefills allocate a new listener on every rebuild.
         pool = {}
         registrations = []
         for incarnation, port in (("A", 6000), ("A", 6000), ("B", 6000), ("C", 7000)):
@@ -143,6 +144,79 @@ class TestReceiverConnectionPool(CustomTestCase):
             self.assertEqual(receiver.bootstrap_infos[0]["pd_incarnation"], incarnation)
             self.assertEqual(receiver.bootstrap_infos[0]["rank_port"], port)
         self.assertEqual(registrations, ["A", "B", "C"])
+
+    def test_persistent_prefill_endpoints_are_cached_until_tcp_disconnect(self):
+        ctx = zmq.Context()
+        self.addCleanup(ctx.destroy, linger=0)
+        self.addCleanup(CommonKVReceiver.close_all_sockets)
+        listeners = []
+        for _ in range(2):
+            listener = ctx.socket(zmq.PULL)
+            listener.bind_to_random_port("tcp://127.0.0.1")
+            listener.rcvtimeo = 3000
+            listeners.append(listener)
+
+        addresses = [
+            listener.getsockopt_string(zmq.LAST_ENDPOINT) for listener in listeners
+        ]
+        pool = {}
+        lookups = []
+        generation = 1
+
+        def fetch(dp, cp, tp, pp):
+            lookups.append(tp)
+            address = addresses[tp]
+            return {
+                "rank_ip": "127.0.0.1",
+                "rank_port": int(address.rsplit(":", 1)[1]),
+                "pd_incarnation": str(generation),
+                "persistent_rank_endpoint": True,
+            }
+
+        def request(room):
+            receiver = _fetching_receiver(pool)
+            receiver.target_tp_ranks = [0, 1]
+            receiver.bootstrap_room = room
+            receiver.kv_mgr.record_failure = Mock()
+            receiver.kv_mgr.update_status = Mock()
+            receiver._get_bootstrap_info_from_server = fetch
+            receiver._register_kv_args = lambda: CommonKVReceiver._register_kv_args(
+                receiver
+            )
+            receiver.kv_mgr.build_registration_frames = lambda **_: [b"register"]
+            receiver._setup_bootstrap_infos()
+            return receiver
+
+        first = request(0)
+        for listener in listeners:
+            self.assertEqual(listener.recv_multipart(), [b"register"])
+        for room in range(1, 100):
+            request(room)
+        self.assertEqual(lookups, [0, 1])
+        self.assertFalse(any(listener.poll(0) for listener in listeners))
+
+        # A process restart, even reusing the exact TCP ports, loses the
+        # registration. A real disconnect drives one rediscovery and resend.
+        for address, listener in zip(addresses, listeners):
+            listener.close(linger=0)
+            monitor = CommonKVReceiver._disconnect_monitors[address]
+            self.assertTrue(monitor.poll(timeout=3000))
+        # The HTTP registry may still advertise the dead ports. A queued PUSH
+        # to a rank that has never connected must not make that route warm.
+        failed = request(100)
+        self.assertIsNone(failed.bootstrap_infos)
+        self.assertFalse(pool)
+        for index, address in enumerate(addresses):
+            listener = ctx.socket(zmq.PULL)
+            listener.rcvtimeo = 3000
+            listener.bind(address)
+            listeners[index] = listener
+        generation = 2
+        after_restart = request(101)
+        self.assertNotEqual(first.bootstrap_infos, after_restart.bootstrap_infos)
+        self.assertEqual(lookups, [0, 1] * 3)
+        for listener in listeners:
+            self.assertEqual(listener.recv_multipart(), [b"register"])
 
     def test_fixed_prefill_uses_cached_registration(self):
         pool = {}

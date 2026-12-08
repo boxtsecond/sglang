@@ -53,6 +53,8 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    PdRoleSwitchFailedOutput,
+    PdRoleSwitchReqOutput,
     TokenizerWorkerRegistrationReq,
     async_sock_recv,
     async_sock_send,
@@ -408,6 +410,8 @@ class MultiTokenizerRouter:
     Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
     """
 
+    pd_role_switch_failed = False
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -506,6 +510,10 @@ class MultiTokenizerRouter:
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:
                     self.all_worker_ipcs.add(recv_obj.worker_ipc_name)
+                    if self.pd_role_switch_failed:
+                        self.socket_mapping.send_output(
+                            recv_obj.worker_ipc_name, PdRoleSwitchFailedOutput()
+                        )
                     logger.info(
                         f"Router registered worker IPC: {recv_obj.worker_ipc_name} "
                         f"(total: {len(self.all_worker_ipcs)})"
@@ -568,6 +576,14 @@ class MultiTokenizerRouter:
             await self._distribute_result_to_workers(recv_obj)
 
     async def _distribute_result_to_workers(self, recv_obj):
+        if (
+            isinstance(recv_obj, PdRoleSwitchReqOutput)
+            and recv_obj.terminal_failure
+            and not self.pd_role_switch_failed
+        ):
+            self.pd_role_switch_failed = True
+            for ipc in self.all_worker_ipcs - {recv_obj.http_worker_ipc}:
+                self.socket_mapping.send_output(ipc, PdRoleSwitchFailedOutput())
         if isinstance(recv_obj, BaseReq):
             # Any output shows the scheduler held the rid: the abort took effect.
             self.pending_aborts.discard(recv_obj.rid)

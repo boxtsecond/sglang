@@ -28,7 +28,10 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOutput,
     BeamSearchOutput,
     ConfigureLoggingReq,
+    PdRoleSwitchFailedOutput,
+    PdRoleSwitchReqOutput,
     RequestOutputStats,
+    TokenizerWorkerRegistrationReq,
 )
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiDetokenizerRouter,
@@ -194,6 +197,30 @@ async def _cancel_loop_tasks():
 
 
 class TestMultiTokenizerMixin(CustomTestCase):
+    def test_terminal_switch_reaches_idle_and_late_workers(self):
+        router = MultiTokenizerRouter.__new__(MultiTokenizerRouter)
+        router.socket_mapping = MagicMock()
+        router.pending_aborts = set()
+        router.all_worker_ipcs = {"owner", "idle"}
+        failed = PdRoleSwitchReqOutput(http_worker_ipc="owner", terminal_failure=True)
+        asyncio.run(router._distribute_result_to_workers(failed))
+        calls = router.socket_mapping.send_output.call_args_list
+        self.assertEqual([c.args[0] for c in calls], ["idle", "owner"])
+        self.assertIsInstance(calls[0].args[1], PdRoleSwitchFailedOutput)
+        self.assertIs(calls[1].args[1], failed)
+        router.receive_from_worker = None
+        late = TokenizerWorkerRegistrationReq(worker_ipc_name="late")
+        with patch.object(
+            multi_tokenizer_mixin,
+            "async_sock_recv",
+            side_effect=[late, asyncio.CancelledError()],
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(router.router_worker_obj())
+        dest, notice = router.socket_mapping.send_output.call_args.args
+        self.assertEqual(dest, "late")
+        self.assertIsInstance(notice, PdRoleSwitchFailedOutput)
+
     def test_tokenizer_router_loop_failure_kills_the_server(self):
         """A failure in either router loop takes the whole server down; it must
         not leave a live server that no longer forwards requests or outputs."""

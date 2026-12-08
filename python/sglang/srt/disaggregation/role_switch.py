@@ -8,14 +8,22 @@ Kept out of scheduler.py to avoid growing it further.
 from __future__ import annotations
 
 import logging
+import time
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Callable, Optional, Tuple
 
-from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.disaggregation.common.conn import CommonKVReceiver
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
 from sglang.srt.managers import disagg_service
-from sglang.srt.managers.io_struct import PdRoleSwitchReqInput, PdRoleSwitchReqOutput
+from sglang.srt.managers.io_struct import (
+    PD_ROLE_SWITCH_FAILURE_MESSAGE,
+    AbortReq,
+    GetInternalStateReq,
+    PdRoleSwitchReqInput,
+    PdRoleSwitchReqOutput,
+    ShutdownReq,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
     ListKind,
@@ -31,7 +39,10 @@ logger = logging.getLogger(__name__)
 
 
 class PdRoleSwitchRestart(Exception):
-    """Break out of the current role's event loop after a successful switch."""
+    """Leave the current role loop after a switch has invalidated its queues."""
+
+    def __init__(self, pending_requests=()):
+        self.pending_requests = pending_requests
 
 
 def run_event_loop_supervisor(
@@ -41,11 +52,51 @@ def run_event_loop_supervisor(
     while True:
         try:
             return dispatch_once(scheduler)
-        except PdRoleSwitchRestart:
+        except PdRoleSwitchRestart as restart:
+            if scheduler._pd_role_switch_unhealthy:
+                return _serve_unhealthy(scheduler, restart.pending_requests)
             logger.info(
                 "Re-dispatching event loop after PD role switch -> %s",
                 scheduler.disaggregation_mode.value,
             )
+
+
+def _serve_unhealthy(scheduler: Scheduler, requests) -> None:
+    """Keep the terminal failure observable until the instance is restarted."""
+    while not scheduler.gracefully_exit:
+        for req in requests:
+            if isinstance(req, ShutdownReq):
+                scheduler.handle_shutdown(req)
+                return
+            if isinstance(req, (PdRoleSwitchReqInput, GetInternalStateReq)):
+                scheduler._process_input_request(req)
+                continue
+            for item in scheduler._tokenized_requests(req):
+                if item.positional_embed_overrides is not None:
+                    item.positional_embed_overrides.reconstruct(get_device().gpu_id)
+                for mm_item in getattr(item.mm_inputs, "mm_items", ()):
+                    mm_item.release_transport_proxies()
+                abort = AbortReq(
+                    rid=item.rid,
+                    finished_reason={
+                        "type": "abort",
+                        "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                        "message": PD_ROLE_SWITCH_FAILURE_MESSAGE,
+                    },
+                )
+                if scheduler.rust_server is None:
+                    scheduler.ipc_channels.send_to_tokenizer.send_output(abort, item)
+                else:
+                    scheduler.rust_server._push_abort_frame(
+                        abort,
+                        prompt_tokens=len(item.input_ids or ()),
+                        cached_tokens=0,
+                        reasoning_tokens=0,
+                    )
+        # Receive the same inputs across ranks without touching either role's queues.
+        requests = scheduler.request_receiver.recv_requests()
+        if not requests:
+            time.sleep(0.01)
 
 
 def handle_pd_role_switch(
@@ -66,6 +117,7 @@ def handle_pd_role_switch(
             old_role=old_role,
             new_role=new_role,
             safe_to_restore=safe_to_restore,
+            terminal_failure=scheduler._pd_role_switch_unhealthy,
         )
 
     rejection = _reject_reason(scheduler, new_role)
@@ -187,14 +239,12 @@ def _set_disaggregation_role(scheduler: Scheduler, new_role: str) -> None:
     if envs.SGLANG_RUST_SERVER.get() and disagg_service.rust_server_serves_kv_bootstrap(
         get_disagg().disaggregation_transfer_backend
     ):
-        # Prefill registers locally. Decode uses the launch-time default for
-        # requests that omit the remote prefill port.
+        # Rust prefill resolution aliases the bootstrap port to its own API.
+        # The immutable input retains the remote default for decode requests.
         fields["disaggregation_bootstrap_port"] = (
             get_serving().port
             if new_role == "prefill"
-            else resolution_result(
-                scheduler.server_args, "disaggregation_bootstrap_port"
-            )
+            else scheduler.server_args.disaggregation_bootstrap_port
         )
     get_context().override("role_switch.flip", **fields)
 
@@ -216,9 +266,7 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
         (
             scheduler._pd_role_switch_unhealthy,
             False,
-            lambda: (
-                "instance is unhealthy after a failed role switch; restart required"
-            ),
+            lambda: PD_ROLE_SWITCH_FAILURE_MESSAGE,
         ),
         (
             scheduler._pd_role_switch_in_progress,

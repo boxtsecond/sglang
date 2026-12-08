@@ -11,8 +11,11 @@ import asyncio
 import json
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import zmq
 
 from sglang.srt.disaggregation.common.conn import CommonKVBootstrapServer
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -65,6 +68,10 @@ def _prefill_manager() -> NixlKVManager:
     mgr._slice_dst = {}
     mgr.transfer_infos = {}
     mgr._staging_outstanding = {}
+    mgr._socket_cache = {}
+    mgr._monitor_cache = {}
+    mgr._socket_send_locks = {}
+    mgr._socket_lock = threading.Lock()
     mgr.transport = NixlTransport(agent=MagicMock())
     mgr.requires_dcp_relayout = MagicMock(return_value=False)
     mgr._init_dcp_pack_buffers_once = MagicMock()
@@ -95,6 +102,74 @@ class TestPrefillPeerLifetime(CustomTestCase):
         self.assertNotIn("old", mgr.transport._layouts)
         self.assertNotIn("old", mgr.transport._remotes)
         self.assertEqual(set(mgr.transport._layouts[""]), {"state:other"})
+
+    def test_rebuilt_prefill_imports_registered_decode_on_first_use(self):
+        mgr = _prefill_manager()
+        mgr.persistent_rank_endpoint = True
+        mgr.local_ip = "127.0.0.1"
+        port, listener = mgr._bind_rank_endpoint()
+        self.addCleanup(listener.close, linger=0)
+        endpoint = mgr.prefill_endpoint
+        mgr._peer_generations = endpoint.generations
+
+        def frames(name, generation):
+            args = _registration(name, process_id="proc", generation=generation)
+            # The oldest supported registration with the optional identity trailer.
+            msg = [
+                b"None",
+                args.endpoint.encode(),
+                b"6000",
+                name.encode(),
+                b"metadata",
+                (0x2000).to_bytes(8, "little"),
+                (0x3000).to_bytes(8, "little"),
+                b"",
+                b"",
+                b"0",
+                b"1",
+                b"0",
+                b"16",
+            ]
+            if generation is not None:
+                msg.extend(
+                    [b""] * 5
+                    + [b"VRAM"]
+                    + [b""] * 8
+                    + [f"PD_ID:proc:{generation}".encode()]
+                )
+            return msg
+
+        mgr._register_peer_frames(frames("fixed", None))
+        mgr._register_peer_frames(frames("old", 1))
+        mgr._register_peer_frames(frames("current", 2))
+        self.assertEqual(set(endpoint.registrations), {"current", "fixed"})
+        rebuilt = _prefill_manager()
+        rebuilt.persistent_rank_endpoint = True
+        rebuilt.prefill_endpoint = endpoint
+        rebuilt._peer_generations = endpoint.generations
+        self.assertEqual(rebuilt._bind_rank_endpoint(), (port, listener))
+        self.assertFalse(rebuilt._peers)
+        rebuilt._register_peer_frames(frames("old", 1))
+        self.assertFalse(rebuilt._restore_peer("old"))
+        self.assertTrue(rebuilt._restore_peer("current"))
+        self.assertIn("current", rebuilt._peers)
+        self.assertIsNot(rebuilt._peers["current"], mgr._peers["current"])
+        self.assertTrue(rebuilt._restore_peer("current"))
+        rebuilt.transport._agent.add_remote_agent.assert_called_once()
+        self.assertTrue(rebuilt._restore_peer("fixed"))
+        self.assertIn("fixed", rebuilt._peers)
+
+        # A decode can rebuild too, before the new prefill imports its predecessor.
+        another = _prefill_manager()
+        another.prefill_endpoint = endpoint
+        another._peer_generations = endpoint.generations
+        another._register_peer_frames(frames("latest", 3))
+        another._register_peer_frames(frames("current", 2))
+        another._register_peer_frames(frames("latest", 3))
+        self.assertFalse(another._restore_peer("current"))
+        self.assertEqual(set(endpoint.registrations), {"fixed", "latest"})
+        self.assertEqual(set(another._peers), {"latest"})
+        self.assertFalse(another._stale_peers)
 
     def test_active_room_defers_retirement_until_it_concludes(self):
         mgr = _prefill_manager()
@@ -193,6 +268,100 @@ class TestPrefillPeerLifetime(CustomTestCase):
         mgr.transport._agent.remove_remote_agent.assert_not_called()
 
 
+class TestPrefillControlSockets(CustomTestCase):
+    def setUp(self):
+        self.mgr = _prefill_manager()
+        self.mgr.defer_decode_allocation = False
+        self.mgr._zmq_ctx = zmq.Context()
+        self.addCleanup(self.mgr._zmq_ctx.destroy, linger=0)
+
+    def _register(self, owner, generation, listener=None):
+        if listener is None:
+            listener = self.mgr._zmq_ctx.socket(zmq.PULL)
+            listener.bind_to_random_port("tcp://127.0.0.1")
+            listener.rcvtimeo = 3000
+            self.addCleanup(listener.close, linger=0)
+        endpoint = listener.getsockopt_string(zmq.LAST_ENDPOINT)
+        agent = f"{owner}-{generation}"
+        peer = _registration(agent, process_id=owner, generation=generation)
+        peer.endpoint, peer.dst_port = "127.0.0.1", int(endpoint.rsplit(":", 1)[1])
+        self.mgr._add_remote_peer(peer)
+        frames = [agent.encode()]
+        self.mgr._send_multipart_locked(endpoint, frames)
+        self.assertEqual(listener.recv_multipart(), frames)
+        return listener, endpoint
+
+    def test_generation_changes_bound_socket_and_monitor_counts(self):
+        mgr = self.mgr
+        previous = ()
+        for generation in range(8):
+            _, endpoint = self._register("decode", generation)
+            for cache in (
+                mgr._socket_cache,
+                mgr._monitor_cache,
+                mgr._socket_send_locks,
+            ):
+                self.assertEqual(set(cache), {endpoint})
+            self.assertTrue(all(sock.closed for sock in previous))
+            previous = (mgr._socket_cache[endpoint], mgr._monitor_cache[endpoint])
+            self.assertFalse(any(sock.closed for sock in previous))
+
+    def test_shared_endpoint_survives_until_the_last_reference_drains(self):
+        mgr = self.mgr
+        listener, shared = self._register("a", 1)
+        sockets = (mgr._socket_cache[shared], mgr._monitor_cache[shared])
+        self._register("a", 2, listener)
+        self._register("b", 1, listener)
+        moved, _ = self._register("a", 3)
+        self.assertIs(mgr._socket_cache[shared], sockets[0])
+        mgr.transfer_infos[ROOM] = {"b-1": SimpleNamespace(room=ROOM)}
+        self._register("b", 2, moved)
+        self.assertFalse(any(sock.closed for sock in sockets))
+        mgr._send_multipart_locked(shared, [b"draining"])
+        self.assertEqual(listener.recv_multipart(), [b"draining"])
+        mgr.transfer_infos.clear()
+        mgr._reap_stale_peers()
+        self.assertTrue(all(sock.closed for sock in sockets))
+
+    def test_retirement_waits_for_in_flight_send(self):
+        mgr = self.mgr
+        listener, endpoint = self._register("decode", 1)
+        old_socket = mgr._socket_cache[endpoint]
+        sending, finish, retiring = (threading.Event() for _ in range(3))
+        connect = mgr._connect
+        retire = mgr._retire_sender_endpoint
+
+        def pause_send(address, **kwargs):
+            sock = connect(address, **kwargs)
+            if sock is old_socket:
+                sending.set()
+                self.assertTrue(finish.wait(3))
+            return sock
+
+        def observe_retirement(address, cleanup):
+            retire(address, cleanup)
+            cleanup.callback(retiring.set)
+
+        with (
+            ThreadPoolExecutor(2) as pool,
+            patch.object(mgr, "_connect", pause_send),
+            patch.object(mgr, "_retire_sender_endpoint", observe_retirement),
+        ):
+            sender = pool.submit(mgr._send_multipart_locked, endpoint, [b"in-flight"])
+            try:
+                self.assertTrue(sending.wait(3))
+                replacement = pool.submit(self._register, "decode", 2)
+                self.assertTrue(retiring.wait(3))
+                self.assertFalse(old_socket.closed)
+                self._register("other", 1, listener)
+            finally:
+                finish.set()
+            sender.result(timeout=3)
+            replacement.result(timeout=3)
+        self.assertTrue(old_socket.closed)
+        self.assertFalse(mgr._socket_cache[endpoint].closed)
+
+
 def _server() -> CommonKVBootstrapServer:
     with patch.object(CommonKVBootstrapServer, "run"):
         return CommonKVBootstrapServer("127.0.0.1", 0)
@@ -245,13 +414,20 @@ class TestPrefillRouteIncarnation(CustomTestCase):
             )
         }
         for generation in (None, "first", "second"):
-            _route_put(server, **({"pd_incarnation": generation} if generation else {}))
+            fields = (
+                {"pd_incarnation": generation, "persistent_rank_endpoint": True}
+                if generation
+                else {}
+            )
+            _route_put(server, **fields)
             status, rank = _route_get(server, **query)
             self.assertEqual(status, 200)
             if generation is None:
                 self.assertNotIn("pd_incarnation", rank)
+                self.assertNotIn("persistent_rank_endpoint", rank)
             else:
                 self.assertEqual(rank["pd_incarnation"], generation)
+                self.assertTrue(rank["persistent_rank_endpoint"])
 
 
 if __name__ == "__main__":

@@ -1,10 +1,14 @@
+import asyncio
 import concurrent.futures
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from sglang.srt import runtime_context as rc  # noqa: E402
+from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.disaggregation import role_switch  # noqa: E402
+from sglang.srt.disaggregation.base.conn import KVArgs
+from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.common.utils import FastQueue  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.nixl import conn as nixl_conn  # noqa: E402
@@ -13,7 +17,10 @@ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers import disagg_service  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
+    BatchTokenizedGenerateReqInput,
     PdRoleSwitchReqInput,
+    ShutdownReq,
+    TokenizedGenerateReqInput,
 )
 from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E402
@@ -43,7 +50,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
     def tearDown(self):
         rc.reset_context()
 
-    def _scheduler(self, mode, *, enable=True, idle=True, **config):
+    def _scheduler(self, mode, *, enable=True, idle=True, resolve_pd=False, **config):
         s = Scheduler.__new__(Scheduler)
         sa = ServerArgs(
             model_path="dummy",
@@ -51,6 +58,8 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
             enable_pd_role_switch=enable,
             **config,
         )
+        if resolve_pd:
+            handle_pd_disaggregation(sa)
         rc.get_context().set_server_args(sa)
         s.server_args = sa
         s.is_fully_idle = MagicMock(return_value=idle)
@@ -129,6 +138,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("in progress", out.message)
+        self.assertFalse(out.terminal_failure)
         s.teardown_disaggregation.assert_not_called()
 
     def test_rejected_when_unhealthy(self):
@@ -140,6 +150,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("unhealthy", out.message)
+        self.assertTrue(out.terminal_failure)
         s.teardown_disaggregation.assert_not_called()
 
     def test_rebuild_failure_marks_unhealthy_and_notifies(self):
@@ -155,6 +166,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("unhealthy", out.message)
+        self.assertTrue(out.terminal_failure)
         self.assertIn("restart", out.message)
         self.assertTrue(s._pd_role_switch_unhealthy)
         self.assertFalse(s._event_loop_should_restart)
@@ -170,6 +182,86 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         )
         self.assertFalse(out2.success)
         self.assertIn("unhealthy", out2.message)
+        self.assertTrue(out2.terminal_failure)
+
+    def test_failed_switch_exits_role_loop_and_rejects_pending_requests(self):
+        for mode, rust in (
+            (DisaggregationMode.PREFILL, False),
+            (DisaggregationMode.DECODE, True),
+        ):
+            with self.subTest(mode=mode, rust=rust):
+                s = self._scheduler(mode)
+                s.init_disaggregation.side_effect = RuntimeError("registry unavailable")
+                s.gracefully_exit = False
+                s.rust_server = MagicMock() if rust else None
+                s.session_controller = s.flush_wrapper = MagicMock()
+                s.external_corpus_manager = None
+                s.enable_unified_cache_external_linker = False
+                s.scheduler_stage_metrics = None
+
+                def control_only(req):
+                    if not isinstance(req, PdRoleSwitchReqInput):
+                        self.fail(
+                            "dispatched inference after an unsuccessful role switch"
+                        )
+                    return s.handle_pd_role_switch(req)
+
+                s._request_dispatcher = control_only
+                s.send_control_output = MagicMock()
+                s.ipc_channels = MagicMock()
+                switch = PdRoleSwitchReqInput(
+                    new_role="decode"
+                    if mode == DisaggregationMode.PREFILL
+                    else "prefill"
+                )
+
+                def request(rid):
+                    return TokenizedGenerateReqInput(
+                        rid=rid,
+                        input_text="test",
+                        input_ids=[1],
+                        mm_inputs=None,
+                        input_embeds=None,
+                        token_type_ids=None,
+                        sampling_params=None,
+                        return_logprob=False,
+                        logprob_start_len=0,
+                        top_logprobs_num=0,
+                        token_ids_logprob=None,
+                        stream=False,
+                    )
+
+                pending = BatchTokenizedGenerateReqInput(
+                    batch=[request("a"), request("b")]
+                )
+                s.request_receiver = MagicMock()
+                s.request_receiver.recv_requests.side_effect = [
+                    [request("c"), switch, ShutdownReq()]
+                ]
+
+                def dispatch(scheduler):
+                    scheduler.process_input_requests([switch, pending])
+                    self.fail("failed switch resumed the old role's transfer loop")
+
+                role_switch.run_event_loop_supervisor(s, dispatch)
+
+                self.assertTrue(s.gracefully_exit)
+                outcomes = [
+                    call.args[0] for call in s.send_control_output.call_args_list
+                ]
+                self.assertEqual(len(outcomes), 2)
+                self.assertIn("registry unavailable", outcomes[0].message)
+                self.assertIn("unhealthy", outcomes[1].message)
+                aborts = (
+                    s.rust_server._push_abort_frame
+                    if rust
+                    else s.ipc_channels.send_to_tokenizer.send_output
+                )
+                rejected = [call.args[0] for call in aborts.call_args_list]
+                self.assertEqual([abort.rid for abort in rejected], ["a", "b", "c"])
+                for abort in rejected:
+                    self.assertEqual(abort.finished_reason["status_code"], 503)
+                    self.assertIn("restart required", abort.finished_reason["message"])
 
     def test_teardown_failure_marks_unhealthy(self):
         """Teardown, the role flip and rebuild are one atomic step: a failure
@@ -185,6 +277,7 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         self.assertFalse(out.success)
         self.assertFalse(out.safe_to_restore)
         self.assertIn("unhealthy", out.message)
+        self.assertTrue(out.terminal_failure)
         self.assertIn("restart", out.message)
         self.assertTrue(s._pd_role_switch_unhealthy)
         self.assertFalse(s._event_loop_should_restart)
@@ -194,6 +287,71 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
         s.init_disaggregation.assert_not_called()
         self.assertEqual(s.disaggregation_mode, DisaggregationMode.PREFILL)
 
+    def test_bootstrap_registration_failure_during_rebuild(self):
+        class Registry(BaseHTTPRequestHandler):
+            def do_PUT(self):
+                self.server.paths.append(self.path)
+                self.send_response(self.server.statuses.pop(0))
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Registry)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        for statuses in ([503] * 5, [503, 200]):
+            with (
+                self.subTest(statuses=statuses),
+                envs.SGLANG_RUST_SERVER.override(False),
+            ):
+                httpd.statuses = list(statuses)
+                httpd.paths = []
+                s = self._scheduler(
+                    DisaggregationMode.DECODE,
+                    host="127.0.0.1",
+                    disaggregation_bootstrap_port=httpd.server_port,
+                    disaggregation_transfer_backend="nixl",
+                )
+                args = KVArgs()
+                args.kv_cache_dtype_str = "auto"
+                args.kv_item_lens = args.state_item_lens = args.state_types = []
+                args.pp_rank = args.system_dp_rank = 0
+                args.page_size = 16
+
+                def rebuild():
+                    args.require_bootstrap_registration = s._pd_role_switch_in_progress
+                    manager = CommonKVManager(
+                        args, DisaggregationMode.PREFILL, s.server_args
+                    )
+                    self.addCleanup(manager._zmq_ctx.destroy, linger=0)
+
+                s.init_disaggregation.side_effect = rebuild
+                with (
+                    patch.dict("os.environ", SGLANG_HOST_IP="127.0.0.1"),
+                    rc.get_parallel().override(
+                        attn_tp_rank=0,
+                        attn_cp_rank=0,
+                        attn_dcp_rank=0,
+                        attn_dp_rank=0,
+                        pp_rank=0,
+                        pp_group=None,
+                    ),
+                    patch("sglang.srt.disaggregation.common.conn.time.sleep"),
+                ):
+                    out = Scheduler.handle_pd_role_switch(
+                        s, PdRoleSwitchReqInput(new_role="prefill")
+                    )
+                success = statuses[-1] == 200
+                self.assertEqual(httpd.paths, ["/route"] * len(statuses), out.message)
+                self.assertEqual(out.success, success, out.message)
+                self.assertEqual(s._pd_role_switch_unhealthy, not success)
+                self.assertEqual(s._event_loop_should_restart, success)
+                if not success:
+                    self.assertFalse(out.safe_to_restore)
+                    self.assertIn("5 attempts: status 503", out.message)
+
     def test_bootstrap_port_follows_the_role_that_serves_it(self):
         for rust, registry, configured, prefill_port in (
             (True, True, {}, 30002),
@@ -201,37 +359,110 @@ class TestHandlePdRoleSwitch(unittest.TestCase):
             (True, False, {"disaggregation_bootstrap_port": 8996}, 8996),
             (False, True, {"disaggregation_bootstrap_port": 8996}, 8996),
         ):
-            with (
-                self.subTest(rust=rust, registry=registry, configured=configured),
-                envs.SGLANG_RUST_SERVER.override(rust),
-                patch.object(
-                    disagg_service,
-                    "rust_server_serves_kv_bootstrap",
-                    return_value=registry,
-                ),
-            ):
-                scheduler = self._scheduler(
-                    DisaggregationMode.DECODE,
-                    port=30002,
-                    disaggregation_transfer_backend="nixl",
-                    **configured,
-                )
-                decode_port = configured.get("disaggregation_bootstrap_port", 8998)
+            for start in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
+                with (
+                    self.subTest(
+                        rust=rust, registry=registry, configured=configured, start=start
+                    ),
+                    envs.SGLANG_RUST_SERVER.override(rust),
+                    patch.object(
+                        disagg_service,
+                        "rust_server_serves_kv_bootstrap",
+                        return_value=registry,
+                    ),
+                ):
+                    scheduler = self._scheduler(
+                        start,
+                        port=30002,
+                        disaggregation_transfer_backend="nixl",
+                        resolve_pd=True,
+                        **configured,
+                    )
+                    ports = {
+                        "decode": configured.get("disaggregation_bootstrap_port", 8998),
+                        "prefill": prefill_port,
+                    }
+                    other = (
+                        "decode" if start == DisaggregationMode.PREFILL else "prefill"
+                    )
+                    self.assertEqual(
+                        rc.get_disagg().disaggregation_bootstrap_port,
+                        ports[start.value],
+                    )
+                    for role in (other, start.value):
+                        out = Scheduler.handle_pd_role_switch(
+                            scheduler, PdRoleSwitchReqInput(new_role=role)
+                        )
+                        self.assertTrue(out.success, out.message)
+                        self.assertEqual(
+                            rc.get_disagg().disaggregation_bootstrap_port, ports[role]
+                        )
+
+
+class TestTerminalRoleSwitchFrontend(unittest.IsolatedAsyncioTestCase):
+    async def test_terminal_reply_fails_other_controls_even_without_a_switch_waiter(
+        self,
+    ):
+        from fastapi import HTTPException
+
+        from sglang.srt.entrypoints import http_server
+        from sglang.srt.managers import tokenizer_control_mixin as control
+        from sglang.srt.managers.io_struct import (
+            FlushCacheReqInput,
+            PdRoleSwitchReqOutput,
+        )
+        from sglang.srt.managers.tokenizer_manager import ServerStatus, TokenizerManager
+
+        manager = object.__new__(TokenizerManager)
+        manager.gracefully_exit = manager.is_pause = False
+        manager.server_status = ServerStatus.Up
+        manager.model_update_result = None
+        manager.session_futures = {}
+        manager._pause_continue_future = None
+        manager.auto_create_handle_loop = lambda: None
+        manager._dispatch_to_scheduler = lambda obj: None
+        with patch.object(
+            control, "get_parallel", return_value=SimpleNamespace(num_dp_ranks=2)
+        ):
+            manager.init_request_dispatcher()
+
+        # A preflight rejection, including an overlapping call, is reversible.
+        manager._result_dispatcher(
+            PdRoleSwitchReqOutput(success=False, safe_to_restore=False)
+        )
+        self.assertTrue(manager.is_ready())
+        flushed = asyncio.create_task(
+            manager.flush_cache_communicator(FlushCacheReqInput())
+        )
+        await asyncio.sleep(0)
+        # A single rank can fail after the HTTP caller has disconnected.
+        disk_update = manager.model_update_result = (
+            asyncio.get_running_loop().create_future()
+        )
+        session = manager.session_futures["session"] = (
+            asyncio.get_running_loop().create_future()
+        )
+        manager._result_dispatcher(PdRoleSwitchReqOutput(terminal_failure=True))
+        for future in (disk_update, session):
+            with self.assertRaises(HTTPException) as error:
+                await future
+            self.assertEqual(error.exception.status_code, 503)
+        with self.assertRaises(HTTPException) as rejected:
+            await asyncio.wait_for(flushed, 1)
+        self.assertEqual(rejected.exception.status_code, 503)
+        with self.assertRaises(HTTPException):
+            await manager.get_loads()
+        manager.server_status = ServerStatus.Up
+        self.assertFalse(manager.is_ready())
+        with patch.object(
+            http_server, "_global_state", SimpleNamespace(tokenizer_manager=manager)
+        ):
+            self.assertEqual((await http_server.ready()).status_code, 503)
+            for path in ("/health", "/health_generate"):
+                request = SimpleNamespace(url=SimpleNamespace(path=path))
                 self.assertEqual(
-                    rc.get_disagg().disaggregation_bootstrap_port, decode_port
+                    (await http_server.health_generate(request)).status_code, 503
                 )
-                ports_at_rebuild = []
-                scheduler.init_disaggregation.side_effect = lambda: (
-                    ports_at_rebuild.append(
-                        rc.get_disagg().disaggregation_bootstrap_port
-                    )
-                )
-                for role in ("prefill", "decode"):
-                    out = Scheduler.handle_pd_role_switch(
-                        scheduler, PdRoleSwitchReqInput(new_role=role)
-                    )
-                    self.assertTrue(out.success, out.message)
-                self.assertEqual(ports_at_rebuild, [prefill_port, decode_port])
 
 
 class TestPdRoleSwitchStartupValidation(unittest.TestCase):
@@ -456,12 +687,8 @@ class TestMooncakeBootstrapThreadRobustness(unittest.TestCase):
         # ACKs, giving a side-effect-free probe of the receive loop.
         m.request_status = {}
         m._socket_send_locks = {}
-
-        def _connect(endpoint, is_ipv6=False):
-            m._socket_send_locks.setdefault(endpoint, threading.Lock())
-            return m._connect.return_value
-
-        m._connect = MagicMock(side_effect=_connect)
+        m._socket_lock = threading.Lock()
+        m._connect = MagicMock()
         self.m = m
         self._push = self._ctx.socket(zmq.PUSH)
         self._push.connect(f"tcp://127.0.0.1:{port}")

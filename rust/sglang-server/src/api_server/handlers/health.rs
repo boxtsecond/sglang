@@ -42,6 +42,9 @@ impl CoreHandle {
         if self.thread_panicked() {
             return Ok(HealthStatus::ThreadPanicked);
         }
+        if self.pd_role_failed() {
+            return Ok(HealthStatus::PdRoleSwitchFailed);
+        }
         if !self.is_serving() {
             return Ok(HealthStatus::NotReady);
         }
@@ -49,9 +52,14 @@ impl CoreHandle {
         // disconnects: a prober that gives up before `timeout` must not
         // cancel the outcome the drain reads (Python's `UnHealthy`).
         let core = self.clone();
-        tokio::spawn(async move { core.run_health_probe(timeout).await })
-            .await
-            .map_err(|error| CoreError::Internal(format!("health probe task: {error}")))?
+        tokio::spawn(async move {
+            match core.until_pd_failure(core.run_health_probe(timeout)).await {
+                Ok(result) => result,
+                Err(_) => Ok(HealthStatus::PdRoleSwitchFailed),
+            }
+        })
+        .await
+        .map_err(|error| CoreError::Internal(format!("health probe task: {error}")))?
     }
 
     async fn run_health_probe(&self, timeout: Duration) -> Result<HealthStatus, CoreError> {

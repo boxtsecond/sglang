@@ -118,6 +118,8 @@ impl CoreHandle {
             // Each DP listener serves its own registry. Decode instead reports
             // its configured default port for contacting a remote prefill.
             deployment_info.disaggregation_bootstrap_port = Some(metadata.port);
+        } else if let Some(port) = facts.disaggregation_bootstrap_port {
+            deployment_info.disaggregation_bootstrap_port = Some(port);
         }
         Ok(ServerInfo {
             launch_fields: metadata.launch_server_info.clone(),
@@ -312,24 +314,51 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_discovery_follows_the_live_role_and_listener_port() {
-        for external in [false, true] {
+        use crate::api_server::grpc::service::GrpcService;
+        use crate::api_server::handlers::HiCacheManager;
+        use crate::message::config::ServerArgs;
+        use DisaggregationMode::{Decode, Prefill};
+        use api::sglang_service_server::SglangService;
+
+        for (start, external, remote_port) in [
+            (Decode, false, 8998),
+            (Prefill, false, 8998),
+            (Prefill, false, 8996),
+            (Decode, true, 8996),
+            (Prefill, true, 8996),
+        ] {
+            let api_port = 30002;
+            let effective_port = |role| {
+                if role == Prefill && !external {
+                    api_port
+                } else {
+                    remote_port
+                }
+            };
             let (handle, intake_rx) = handle_with_metadata(CoreMetadata {
-                port: 30002,
-                disaggregation_mode: DisaggregationMode::Decode,
+                port: api_port,
+                disaggregation_mode: start,
                 deployment_info: crate::message::config::DeploymentInfo {
-                    disaggregation_bootstrap_port: Some(8998),
+                    disaggregation_bootstrap_port: Some(effective_port(start)),
                     external_kv_bootstrap: external,
                     ..Default::default()
                 },
                 ..Default::default()
             });
-            for role in [DisaggregationMode::Prefill, DisaggregationMode::Decode] {
+            let args = Arc::new(ServerArgs::default());
+            let hicache = Arc::new(HiCacheManager::new(handle.clone(), &args));
+            let grpc = GrpcService::new(handle.clone(), args, hicache);
+            for role in [if start == Prefill { Decode } else { Prefill }, start] {
+                let expected = effective_port(role);
                 handle.inner.frontend.invalidate();
                 let reply = bytes::Bytes::from(
                     rmp_serde::to_vec_named(&serde_json::json!({
                         "internal_state": {
                             "model_path": "model", "served_model_name": "model",
-                            "disaggregation_mode": role
+                            "disaggregation_mode": role,
+                            // The scheduler can report the deployment base port;
+                            // a Rust prefill listener advertises its own port.
+                            "disaggregation_bootstrap_port": if role == Prefill && !external { 30000 } else { expected }
                         }
                     }))
                     .unwrap(),
@@ -339,11 +368,6 @@ mod tests {
                     answer_local_control(&intake_rx, reply).await;
                 });
                 let info = info.unwrap();
-                let expected = if role == DisaggregationMode::Prefill && !external {
-                    30002
-                } else {
-                    8998
-                };
                 assert_eq!(info.disaggregation_mode, role);
                 assert_eq!(
                     info.deployment_info.disaggregation_bootstrap_port,
@@ -352,6 +376,19 @@ mod tests {
                 assert_eq!(
                     info.to_json().unwrap()["disaggregation_bootstrap_port"],
                     expected
+                );
+                let (response, ()) = tokio::join!(
+                    grpc.get_server_info(tonic::Request::new(api::GetServerInfoRequest {})),
+                    answer_local_control(&intake_rx, empty_internal_state_reply()),
+                );
+                assert_eq!(
+                    response
+                        .unwrap()
+                        .into_inner()
+                        .deployment_info
+                        .unwrap()
+                        .disaggregation_bootstrap_port,
+                    Some(u32::from(expected))
                 );
             }
         }

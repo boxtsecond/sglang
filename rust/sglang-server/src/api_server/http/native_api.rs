@@ -629,6 +629,7 @@ async fn health_generate(
         }
         Ok(
             HealthStatus::NotReady
+            | HealthStatus::PdRoleSwitchFailed
             | HealthStatus::Stalled
             | HealthStatus::ThreadPanicked
             | HealthStatus::Draining,

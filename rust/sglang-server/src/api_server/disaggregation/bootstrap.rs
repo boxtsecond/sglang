@@ -31,6 +31,8 @@ struct PrefillRankInfo {
     rank_port: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pd_incarnation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    persistent_rank_endpoint: Option<bool>,
 }
 
 /// Python's (`PrefillServerInfo`).
@@ -229,6 +231,8 @@ struct Route {
     rank_port: i64,
     #[serde(default)]
     pd_incarnation: Option<String>,
+    #[serde(default)]
+    persistent_rank_endpoint: Option<bool>,
     #[serde(deserialize_with = "parse_int")]
     page_size: i64,
     #[serde(default)]
@@ -335,6 +339,7 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
                 rank_ip: body.rank_ip.clone(),
                 rank_port: body.rank_port,
                 pd_incarnation: body.pd_incarnation.clone(),
+                persistent_rank_endpoint: body.persistent_rank_endpoint,
             },
         );
         topo
@@ -711,12 +716,16 @@ mod tests {
         let (_rt, addr) = start_on_free_port();
         let path = "/route?prefill_dp_rank=0&prefill_cp_rank=0&target_tp_rank=0&target_pp_rank=0";
         for incarnation in ["first", "second"] {
-            let registration = put_route(serde_json::json!({"pd_incarnation": incarnation}));
+            let registration = put_route(serde_json::json!({
+                "pd_incarnation": incarnation,
+                "persistent_rank_endpoint": true,
+            }));
             assert_eq!(request(addr, "PUT", "/route", Some(&registration)).0, 200);
             let (status, body) = request(addr, "GET", path, None);
             assert_eq!(status, 200);
             let rank: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(rank["pd_incarnation"], incarnation);
+            assert_eq!(rank["persistent_rank_endpoint"], true);
         }
     }
 

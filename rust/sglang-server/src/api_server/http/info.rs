@@ -566,6 +566,13 @@ const RELAYED_BY: &[(&str, &[&str])] = &[
 ];
 
 fn relayed_by(tag: &str) -> Option<&'static [&'static str]> {
+    // Only authenticated peers may relay a terminal switch result. Apply the
+    // same authorization as the public operation that produced the result.
+    let tag = if tag == crate::api_server::handlers::CoreHandle::PD_ROLE_FAILURE_NOTICE {
+        "PdRoleSwitchReqInput"
+    } else {
+        tag
+    };
     RELAYED_BY
         .iter()
         .find(|(relayed, _)| *relayed == tag)
@@ -2911,6 +2918,68 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(intake_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_role_failure_on_one_rank_marks_the_other_http_listener_unready() {
+        // The two schedulers both pass the preflight; only one fails the rebuild.
+        async fn switch_replies(intake: flume::Receiver<TmEvent>, local_failure: bool) {
+            for terminal in [false, local_failure] {
+                let TmEvent::Intake { request, admission } = intake.recv_async().await.unwrap()
+                else {
+                    panic!("expected a role switch");
+                };
+                assert!(admission.try_accept());
+                let reply = rmp_serde::to_vec_named(&serde_json::json!({
+                    "success": !terminal, "old_role": "decode", "new_role": "prefill",
+                    "message": if terminal { "rebuild failed" } else { "ok" },
+                    "terminal_failure": terminal,
+                }))
+                .unwrap();
+                request
+                    .sink
+                    .try_send(ResponseItem::Control(reply.into()))
+                    .unwrap();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let args = |rank| {
+            let mut args = rank0_args();
+            args.api_keys.admin_api_key = Some("sk-admin".into());
+            args.deployment_info.dp_size = 2;
+            args.deployment_info.dp_rank = Some(rank);
+            args.deployment_info.enable_pd_role_switch = true;
+            args.deployment_info.rust_server_endpoints[1] = endpoint(1, &url);
+            args
+        };
+        let (peer, peer_intake, _peer_aborts) = test_state(args(1));
+        let peer_app = routes().with_state(peer.clone());
+        tokio::spawn(async move { axum::serve(listener, peer_app).await.unwrap() });
+        let peers = peer_endpoints(&args(0).deployment_info, 0, &Default::default()).unwrap();
+        let (origin, local_intake, _local_aborts) =
+            test_state_with_peers(args(0), peers, Vec::new());
+        let switch = PdRoleSwitch {
+            new_role: "prefill".into(),
+            decode_cuda_graph_bs: None,
+            decode_cuda_graph_memory_gb: None,
+            prepare_only: false,
+        };
+        let (result, (), ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                origin.core.pd_role_switch(switch),
+                switch_replies(local_intake, true),
+                switch_replies(peer_intake, false)
+            )
+        })
+        .await
+        .expect("both ranks received and completed the role switch");
+        assert!(result.unwrap().terminal_failure);
+        assert!(origin.core.pd_role_failed());
+        assert!(peer.core.pd_role_failed());
+        let ready = reqwest::get(format!("{url}/ready")).await.unwrap();
+        assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// Every control operation a listener fans out reaches the other DP

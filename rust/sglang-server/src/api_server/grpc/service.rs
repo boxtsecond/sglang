@@ -267,6 +267,9 @@ impl SglangService for GrpcService {
             Ok(HealthStatus::NotReady) => Err(Status::unavailable(
                 "server is still completing its startup warmup",
             )),
+            Ok(HealthStatus::PdRoleSwitchFailed) => Err(Status::unavailable(
+                crate::api_server::core::CoreError::PdRoleSwitchFailed.to_string(),
+            )),
             Ok(HealthStatus::Stalled) => Err(Status::unavailable(
                 "no scheduler output within the health-check timeout",
             )),

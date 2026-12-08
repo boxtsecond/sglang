@@ -7,7 +7,7 @@ from sglang.srt.managers.communicator import FanOutCommunicator
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestQueueingCall(CustomTestCase):
@@ -45,6 +45,23 @@ class TestQueueingCall(CustomTestCase):
             self.assertEqual(sent, ["A", "B", "C"])
 
         asyncio.run(scenario())
+
+
+class TestTerminalFailure(unittest.IsolatedAsyncioTestCase):
+    async def test_pending_and_future_calls_fail_without_resending(self):
+        for mode in ("queueing", "watching"):
+            with self.subTest(mode=mode):
+                sent = []
+                comm = FanOutCommunicator(sent.append, 2, mode)
+                tasks = [asyncio.create_task(comm(i)) for i in range(2)]
+                await asyncio.sleep(0)
+                comm.handle_recv("first rank")
+                comm.fail(lambda: RuntimeError("terminal failure"))
+                tasks.append(asyncio.create_task(comm(2)))
+                for task in tasks:
+                    with self.assertRaisesRegex(RuntimeError, "terminal failure"):
+                        await asyncio.wait_for(task, 1)
+                self.assertEqual(sent, [0])
 
 
 if __name__ == "__main__":

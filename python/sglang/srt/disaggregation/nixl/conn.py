@@ -9,6 +9,8 @@ import struct
 import threading
 import time
 import uuid
+import weakref
+from contextlib import ExitStack
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -16,6 +18,7 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 import torch
+import zmq
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.common.staging_handler import StagingTransferInfo
@@ -94,6 +97,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.network import NetworkAddress, get_zmq_socket_on_host
 
 try:
     from nixl._bindings import (
@@ -702,6 +706,23 @@ def repeat_indices_over_layers(
     return (offsets[:, None] + indices[None, :]).ravel().astype(np.int32)
 
 
+class NixlPrefillEndpoint:
+    """One scheduler rank's listener and serialized decode registrations.
+
+    No NIXL handles or local GPU buffers survive a manager teardown. A rebuilt
+    prefill imports a peer on its first transfer, after the fixed decode has
+    proved that the named agent is still in use.
+    """
+
+    def __init__(self, host: str):
+        self.port, self.socket = get_zmq_socket_on_host(
+            zmq.Context.instance(), zmq.PULL, host=host
+        )
+        weakref.finalize(self, self.socket.close, linger=0)
+        self.registrations: Dict[str, List[bytes]] = {}
+        self.generations: Dict[Tuple[str, int], Tuple[int, str]] = {}
+
+
 class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # The decode control socket multiplexes tagged messages, so the status
     # message is tagged too. It is new to NIXL, hence free to carry the reason.
@@ -719,6 +740,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     pd_role_generation: Optional[int] = None
     _peer_generations = None
     _stale_peers = None
+    prefill_endpoint: Optional[NixlPrefillEndpoint] = None
 
     def __init__(
         self,
@@ -726,7 +748,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         disaggregation_mode: DisaggregationMode,
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
+        prefill_endpoint: Optional[NixlPrefillEndpoint] = None,
     ):
+        self.prefill_endpoint = prefill_endpoint
+        self.persistent_rank_endpoint = (
+            server_args.enable_pd_role_switch
+            and disaggregation_mode == DisaggregationMode.PREFILL
+        )
         if server_args.enable_pd_role_switch:
             self.pd_process_id = _worker_process_id(os.getpid())
             self.pd_role_generation = next(_ROLE_GENERATIONS)
@@ -762,7 +790,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         # D-P-D cycle. Identity is (process id, rank), generation increases with
         # every rebuilt role manager.
         self._peer_registry_lock = threading.Lock()
-        self._peer_generations: Dict[Tuple[str, int], Tuple[int, str]] = {}
+        self._peer_generations: Dict[Tuple[str, int], Tuple[int, str]] = (
+            self.prefill_endpoint.generations
+            if self.prefill_endpoint is not None
+            else {}
+        )
         # Agents superseded by a newer generation, retired once quiescent.
         self._stale_peers: Set[str] = set()
         # Per-agent count of transfer chunks holding a peer's dlists.
@@ -871,6 +903,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             raise ValueError(
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
+
+    def _bind_rank_endpoint(self):
+        if not self.persistent_rank_endpoint:
+            return super()._bind_rank_endpoint()
+        if self.prefill_endpoint is None:
+            self.prefill_endpoint = NixlPrefillEndpoint(self.local_ip)
+        return self.prefill_endpoint.port, self.prefill_endpoint.socket
 
     def _start_heartbeat_checker_thread(self) -> threading.Thread:
         worker = super()._start_heartbeat_checker_thread()
@@ -2421,7 +2460,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             owner = (decode_kv_args.pd_process_id, decode_kv_args.decode_tp_rank)
             # The bootstrap thread is the only writer to the generation table.
             previous = self._peer_generations.get(owner)
-            if previous is not None and generation <= previous[0]:
+            if (
+                previous is not None
+                and generation <= previous[0]
+                and previous != (generation, agent_name)
+            ):
                 return
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size, decode_kv_args.dst_dcp_rank
@@ -2435,7 +2478,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             decode_kv_args.unified_layout_error = str(exc)
         # Publish the validation result with the peer, including rejected peers
         # whose requests must fail before any KV, state, or aux writes.
-        self.decode_kv_args_table[agent_name] = decode_kv_args
+        with self._peer_registry_lock:
+            self.decode_kv_args_table[agent_name] = decode_kv_args
         if decode_kv_args.unified_layout_error:
             logger.error(
                 "Rejected NIXL peer %s: %s",
@@ -2455,24 +2499,26 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         if generation is not None:
             with self._peer_registry_lock:
                 self._peer_generations[owner] = (generation, agent_name)
-                if previous is not None:
+                if previous is not None and previous[1] != agent_name:
                     self._stale_peers.add(previous[1])
+                    if self.prefill_endpoint is not None:
+                        self.prefill_endpoint.registrations.pop(previous[1], None)
             self._reap_stale_peers()
 
     def _reap_stale_peers(self) -> None:
         if not self._stale_peers:
             return
-        with self._peer_registry_lock:
-            self._reap_stale_peers_locked()
+        with ExitStack() as cleanup, self._peer_registry_lock:
+            self._reap_stale_peers_locked(cleanup)
 
-    def _reap_stale_peers_locked(self) -> None:
+    def _reap_stale_peers_locked(self, cleanup: ExitStack) -> None:
         """Retire superseded peers that are provably quiescent. Caller holds
         ``_peer_registry_lock``; the transport call is made under it so no
         chunk can claim a peer between the check and the release."""
         ready = [agent for agent in self._stale_peers if self._peer_is_quiescent(agent)]
         for agent in ready:
             try:
-                self._forget_peer(agent)
+                self._forget_peer(agent, cleanup)
             except Exception:
                 # The transport still holds an unsettled write for this peer;
                 # keep it stale and retry at the next quiescent check.
@@ -2499,7 +2545,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
         return True
 
-    def _forget_peer(self, agent_name: str) -> None:
+    def _forget_peer(self, agent_name: str, cleanup: ExitStack) -> None:
         # Transport first: it is the only step that can refuse, and a refusal
         # must leave this manager's tables pointing at the still-live peer.
         peer = self._peers.get(agent_name)
@@ -2509,7 +2555,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 remote=None, layout=_state_src_layout(agent_name)
             )
         self._peers.pop(agent_name, None)
-        self.decode_kv_args_table.pop(agent_name, None)
+        registration = self.decode_kv_args_table.pop(agent_name, None)
+        if registration is not None:
+            address = NetworkAddress(registration.endpoint, registration.dst_port)
+            # A newer generation, a different rank, or a still-draining peer
+            # can share this control endpoint.
+            if not any(
+                NetworkAddress(other.endpoint, other.dst_port) == address
+                for other in self.decode_kv_args_table.values()
+            ):
+                self._retire_sender_endpoint(address.to_tcp(), cleanup)
         self._peer_reload_times.pop(agent_name, None)
         self._prepared_state_plans.pop(agent_name, None)
         self._state_layout_rejections.pop(agent_name, None)
@@ -4075,6 +4130,26 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self.register_deferred_ack_target(room_to_be_aborted, ack_target)
         self._maybe_ack_drained_abort(room_to_be_aborted)
 
+    def _register_peer_frames(self, frames: List[bytes]) -> None:
+        args = KVArgsRegisterInfo.from_zmq(frames)
+        self._add_remote_peer(args)
+        if (
+            self.prefill_endpoint is not None
+            and self.decode_kv_args_table.get(args.agent_name) is args
+        ):
+            self.prefill_endpoint.registrations[args.agent_name] = frames
+
+    def _restore_peer(self, agent_name: str) -> bool:
+        if (
+            self.prefill_endpoint is not None
+            and agent_name not in self.decode_kv_args_table
+        ):
+            frames = self.prefill_endpoint.registrations.get(agent_name)
+            if frames is None:
+                return False
+            self._add_remote_peer(KVArgsRegisterInfo.from_zmq(frames))
+        return True
+
     def _start_bootstrap_thread(self):
         recv = self._make_worker_recv(self.server_socket)
 
@@ -4117,12 +4192,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 agent_name = waiting_req_bytes[3].decode("ascii")
                 if room == "None":
                     # Register new peer and save KV base pointers.
-                    self._add_remote_peer(
-                        KVArgsRegisterInfo.from_zmq(waiting_req_bytes)
-                    )
+                    self._register_peer_frames(waiting_req_bytes)
                     logger.debug(f"Register KVArgs from {agent_name} successfully")
                     continue
                 room = int(room)
+                if not self._restore_peer(agent_name):
+                    continue
                 if self._peer_generations and (
                     agent_name not in self.decode_kv_args_table
                     or agent_name in self._stale_peers

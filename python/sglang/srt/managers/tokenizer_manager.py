@@ -677,6 +677,32 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     pushed_to_ranks: Optional[PushedToRanks] = None
     all_pushed_to_ranks: Optional[PushedToRanks] = None
 
+    def _handle_pd_role_switch_failure(self, _reply) -> None:
+        if self.pd_role_switch_failed:
+            return
+        self.pd_role_switch_failed = True
+        self.server_status = ServerStatus.UnHealthy
+        # The scheduler can still answer role-switch retries and state reads.
+        for comm in self._control_communicator_by_type.values():
+            if comm not in (
+                self.pd_role_switch_communicator,
+                self.get_internal_state_communicator,
+            ):
+                comm.fail(self._pd_role_switch_error)
+        for future in (
+            *self.session_futures.values(),
+            self.model_update_result,
+            self._pause_continue_future,
+        ):
+            if future is not None and not future.done():
+                future.set_exception(self._pd_role_switch_error())
+        if self.is_pause:
+            asyncio.create_task(self._wake_failed_pause_waiters())
+
+    async def _wake_failed_pause_waiters(self) -> None:
+        async with self.is_pause_cond:
+            self.is_pause_cond.notify_all()
+
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
 
@@ -691,7 +717,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     @server_status.setter
     def server_status(self, value) -> None:
-        self._set_engine_state_field("_server_status", value)
+        if not self.pd_role_switch_failed or value == ServerStatus.UnHealthy:
+            self._set_engine_state_field("_server_status", value)
 
     @property
     def gracefully_exit(self) -> bool:
@@ -929,12 +956,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
     def _dispatch_to_scheduler(self, obj: Any) -> Optional[asyncio.Future]:
+        self._check_scheduler_available(obj)
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
         with self._counted_send(obj):
             return sock_send(self.send_to_scheduler, obj)
 
     async def _async_dispatch_to_scheduler(self, obj: Any) -> None:
+        self._check_scheduler_available(obj)
         if self.tokenizer_ipc_name is not None:
             stamp_http_worker_ipc(obj, self.tokenizer_ipc_name)
         with self._counted_send(obj):
@@ -1024,6 +1053,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.is_pause_cond = asyncio.Condition()
         # Future for awaiting pause/continue broadcast confirmation
         self._pause_continue_future: Optional[asyncio.Future] = None
+        self._pause_continue_lock = asyncio.Lock()
 
         # Shrink admission gate, scoped to the slots that are leaving.
         self._elastic_shrink_pause_event = asyncio.Event()
@@ -1193,6 +1223,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         self.auto_create_handle_loop()
 
+        if self.pd_role_switch_failed:
+            raise self._pd_role_switch_error()
+
         # Normalize the request
         obj.normalize_batch_and_arguments()
         self._set_default_priority(obj)
@@ -1233,7 +1266,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.request_logger.log_received_request(obj, self.tokenizer, request)
 
             async with self.is_pause_cond:
-                await self.is_pause_cond.wait_for(lambda: not self.is_pause)
+                await self.is_pause_cond.wait_for(
+                    lambda: not self.is_pause or self.pd_role_switch_failed
+                )
+                if self.pd_role_switch_failed:
+                    raise self._pd_role_switch_error()
                 for state in request_states.values():
                     state.waiting_at_pause_gate = False
 
@@ -3355,6 +3392,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
 
     async def pause_generation(self, obj: PauseGenerationReqInput):
+        self._check_scheduler_available(obj)
         if self.tokenizer_ipc_name is not None:
             # Send to router which will broadcast to all workers
             # (router also handles forwarding to scheduler for non-abort modes)
@@ -3374,6 +3412,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _abort_all_until_unlocked(self):
         # we are using the model_update_lock to check if there is still on-going requests.
         while True:
+            if self.pd_role_switch_failed:
+                raise self._pd_role_switch_error()
             # TODO: maybe make it async instead of fire-and-forget
             self.abort_request(abort_all=True)
             is_locked = await self.model_update_lock.is_locked()
@@ -3382,6 +3422,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             await asyncio.sleep(1.0)
 
     async def continue_generation(self, obj: ContinueGenerationReqInput):
+        self._check_scheduler_available(obj)
         if self.tokenizer_ipc_name is not None:
             await self._pause_continue_through_router(obj)
             return
@@ -3394,10 +3435,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _pause_continue_through_router(
         self, obj: Union[PauseGenerationReqInput, ContinueGenerationReqInput]
     ):
-        loop = asyncio.get_event_loop()
-        self._pause_continue_future = loop.create_future()
-        self._dispatch_to_scheduler(obj)
-        await self._pause_continue_future
+        async with self._pause_continue_lock:
+            self._check_scheduler_available(obj)
+            self._pause_continue_future = asyncio.get_running_loop().create_future()
+            try:
+                self._dispatch_to_scheduler(obj)
+                await self._pause_continue_future
+            finally:
+                self._pause_continue_future = None
 
     def _handle_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Called from handle_loop when a broadcast arrives from the router."""
@@ -3407,6 +3452,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def _apply_pause_continue_broadcast(self, obj: PauseContinueBroadcastReq):
         """Apply pause/continue state under the condition lock."""
         async with self.is_pause_cond:
+            if self.pd_role_switch_failed:
+                return
             if obj.is_pause:
                 self.is_pause = True
             else:
@@ -3416,7 +3463,6 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Resolve the pending future if this worker initiated the pause/continue
         if self._pause_continue_future and not self._pause_continue_future.done():
             self._pause_continue_future.set_result(True)
-            self._pause_continue_future = None
 
     async def update_weights_from_disk(
         self,
@@ -5056,6 +5102,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             future.set_result(recv_obj.session_id if recv_obj.success else None)
 
     def _handle_update_weights_from_disk_req_output(self, recv_obj):
+        if self.pd_role_switch_failed:
+            return
         if self.model_update_expected_workers == 1:
             self.model_update_result.set_result(recv_obj)
         else:

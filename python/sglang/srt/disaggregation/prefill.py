@@ -424,6 +424,9 @@ class PrefillBootstrapQueue:
         kv_args.engine_rank = self.tp_rank
         kv_args.pp_rank = self.pp_rank
         kv_args.system_dp_rank = get_parallel().dp_rank
+        kv_args.require_bootstrap_registration = (
+            self.scheduler._pd_role_switch_in_progress
+        )
         kv_args.rust_http_port = (
             self.scheduler.rust_server.http_port
             if self.scheduler.rust_server is not None
@@ -569,6 +572,14 @@ class PrefillBootstrapQueue:
             if self.transfer_backend == TransferBackend.ASCEND
             else {}
         )
+        persistent_endpoint = (
+            self.transfer_backend == TransferBackend.NIXL
+            and self.scheduler.server_args.enable_pd_role_switch
+        )
+        if persistent_endpoint:
+            kv_manager_kwargs["prefill_endpoint"] = getattr(
+                self.scheduler, "_nixl_prefill_endpoint", None
+            )
         kv_manager = kv_manager_class(
             kv_args,
             DisaggregationMode.PREFILL,
@@ -576,6 +587,9 @@ class PrefillBootstrapQueue:
             self.is_mla_backend,
             **kv_manager_kwargs,
         )
+        if persistent_endpoint:
+            # The scheduler owns the listener through idle P -> D -> P cycles.
+            self.scheduler._nixl_prefill_endpoint = kv_manager.prefill_endpoint
         # main_kv_page_row implies the Mooncake manager, the only one that packs.
         if kv_args.main_kv_page_row and kv_args.draft_kv_head_num:
             kv_manager.set_draft_kv_tensors(

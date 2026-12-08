@@ -34,6 +34,7 @@ class FanOutCommunicator(Generic[T]):
         self._send = send
         self._fan_out = fan_out
         self._mode = mode
+        self._failure: Optional[Callable[[], Exception]] = None
         self._result_event: Optional[asyncio.Event] = None
         self._result_values: Optional[List[T]] = None
         # DP rank of each reply, None when the sender did not stamp one.
@@ -45,12 +46,23 @@ class FanOutCommunicator(Generic[T]):
 
         assert mode in ["queueing", "watching"]
 
+    def fail(self, error_factory: Callable[[], Exception]) -> None:
+        """Fail both pending and future calls when the receiver is gone."""
+        self._failure = error_factory
+        if self._result_event is not None:
+            self._result_event.set()
+
+    def _check_failure(self) -> None:
+        if self._failure is not None:
+            raise self._failure()
+
     async def queueing_call(self, obj: T):
         # asyncio.Lock is FIFO-fair: a new caller cannot acquire while earlier
         # callers are still waiting, so requests are strictly serialized in
         # arrival order. It also releases on exception/cancellation, so a
         # failed caller never blocks the callers queued behind it.
         async with self._queueing_lock:
+            self._check_failure()
             if obj is not None:
                 self._send(obj)
 
@@ -61,6 +73,7 @@ class FanOutCommunicator(Generic[T]):
             requested = self._fan_out
             try:
                 await self._result_event.wait()
+                self._check_failure()
                 # Snapshot: a straggler absorbed below must not reach the caller.
                 result_values = list(self._result_values)
                 # Absorb replies a set_fan_out shrink left owed, so the next call never
@@ -69,12 +82,14 @@ class FanOutCommunicator(Generic[T]):
                 deadline = loop.time() + self._STRAGGLER_WINDOW_S
                 while len(self._result_values) < requested and loop.time() < deadline:
                     await asyncio.sleep(self._STRAGGLER_POLL_S)
+                self._check_failure()
                 return result_values
             finally:
                 self._result_event = self._result_values = None
                 self._result_senders = self._result_fan_out = None
 
     async def watching_call(self, obj):
+        self._check_failure()
         if self._result_event is None:
             assert self._result_values is None
             self._result_values = []
@@ -95,6 +110,7 @@ class FanOutCommunicator(Generic[T]):
         if self._result_event is event:
             self._result_event = self._result_values = None
             self._result_senders = self._result_fan_out = None
+        self._check_failure()
         return result_values
 
     async def __call__(self, obj):

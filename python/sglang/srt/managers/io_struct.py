@@ -2619,6 +2619,11 @@ class SlowDownReqOutput(BaseReq, kw_only=True):
     pass
 
 
+PD_ROLE_SWITCH_FAILURE_MESSAGE = (
+    "instance is unhealthy after a failed role switch; restart required"
+)
+
+
 class PdRoleSwitchReqInput(BaseReq, kw_only=True):
     # Target role; "" is an invalid sentinel rejected by the handler.
     new_role: Literal["prefill", "decode", ""] = ""
@@ -2637,6 +2642,12 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     old_role: str = ""
     new_role: str = ""
     safe_to_restore: bool = False
+    # Only a destructive switch failure requires an instance restart.
+    terminal_failure: bool = False
+
+
+class PdRoleSwitchFailedOutput(BaseReq, kw_only=True):
+    """Notify tokenizer workers which did not issue the failed switch."""
 
 
 class AbortReq(BaseReq, kw_only=True):

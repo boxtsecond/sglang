@@ -299,7 +299,7 @@ def _alias_bootstrap_port_to_api_port(server_args: ServerArgs) -> None:
         for f in record_fields(type(server_args))
         if f.name == "disaggregation_bootstrap_port"
     )
-    if cfg.disaggregation_bootstrap_port not in (
+    if not cfg.enable_pd_role_switch and cfg.disaggregation_bootstrap_port not in (
         default_port,
         cfg.port,
     ):

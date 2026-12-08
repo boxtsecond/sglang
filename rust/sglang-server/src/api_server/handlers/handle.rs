@@ -165,6 +165,8 @@ pub(super) struct CoreInner {
     pub(super) response_activity: ActivityCounter,
     pub(super) thread_panics: Arc<ThreadPanics>,
     pub(super) startup_ready: AtomicBool,
+    /// A destructive rebuild failure cannot be cleared by another scheduler heartbeat.
+    pub(super) pd_role_failure: SetOnce<()>,
     /// `true` while Python runs its `--warmups` through this listener.
     pub(super) custom_warmups_pending: watch::Sender<bool>,
     pub(super) is_disaggregation: bool,
@@ -217,6 +219,7 @@ impl CoreHandle {
                 response_activity: config.response_activity,
                 thread_panics: config.thread_panics,
                 startup_ready: AtomicBool::new(config.startup_ready),
+                pd_role_failure: SetOnce::new(),
                 custom_warmups_pending: watch::Sender::new(false),
                 is_disaggregation: config.is_disaggregation,
                 mm_limits: config.mm_limits,
@@ -247,7 +250,27 @@ impl CoreHandle {
     }
 
     pub(crate) fn is_ready(&self) -> bool {
-        self.inner.startup_ready.load(Ordering::Acquire)
+        self.inner.startup_ready.load(Ordering::Acquire) && !self.pd_role_failed()
+    }
+
+    pub(crate) fn pd_role_failed(&self) -> bool {
+        self.inner.pd_role_failure.get().is_some()
+    }
+
+    /// Cancel a waiter even if the terminal transition occurs while a channel
+    /// is full or while another deployment rank still owes its response.
+    pub(crate) async fn until_pd_failure<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> Result<T, CoreError> {
+        if !self.inner.metadata.deployment_info.enable_pd_role_switch {
+            return Ok(work.await);
+        }
+        tokio::select! {
+            biased;
+            _ = self.inner.pd_role_failure.wait() => Err(CoreError::PdRoleSwitchFailed),
+            result = work => Ok(result),
+        }
     }
 
     /// Whether health may answer 200: startup warmup finished (or was

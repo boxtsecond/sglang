@@ -172,6 +172,14 @@ struct LoadsQuery {
 }
 
 async fn loads(State(state): State<Arc<AppState>>, Query(query): Query<LoadsQuery>) -> Response {
+    let core = &state.core;
+    match core.until_pd_failure(read_loads(&state, query)).await {
+        Ok(response) => response,
+        Err(error) => native_error(error.http_status(), &error.to_string(), false),
+    }
+}
+
+async fn read_loads(state: &AppState, query: LoadsQuery) -> Response {
     let args = &state.server_args;
     let Some(path) = args.load_snapshot_path.as_deref() else {
         return native_error(
